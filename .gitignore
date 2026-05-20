@@ -1,0 +1,9 @@
+.gradle/
+.deps/
+build/
+out/
+*.iml
+/.idea/
+*.log
+*.sqlite3
+burp-mcp-token.txt
