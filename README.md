@@ -1,8 +1,33 @@
 # Burp MCP Bridge
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Java 21](https://img.shields.io/badge/Java-21-blue)](#环境要求)
+[![Gradle](https://img.shields.io/badge/Build-Gradle-02303A)](#构建)
+
 Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`Repeater`、`Scanner`、接口聚合索引等能力暴露给支持 MCP 的 AI 客户端。
 
 工具清单见 [docs/mcp-tools.md](docs/mcp-tools.md)。
+
+## 概览
+
+- Burp 内嵌式 MCP bridge
+- 本地 HTTP MCP 服务，默认监听 `127.0.0.1:31337`
+- 面向 Claude Code 等 MCP 客户端
+- 支持接口聚合、去重、发包、Repeater、扫描、SQLite 索引
+
+## 快速导航
+
+- [特性](#特性)
+- [环境要求](#环境要求)
+- [构建](#构建)
+- [安装到 Burp](#安装到-burp)
+- [MCP 服务](#mcp-服务)
+- [Claude Code 配置示例](#claude-code-配置示例)
+- [Burp 面板说明](#burp-面板说明)
+- [SQLite 接口索引](#sqlite-接口索引)
+- [Token 持久化](#token-持久化)
+- [调试与日志](#调试与日志)
+- [当前已知限制](#当前已知限制)
 
 ## 特性
 
