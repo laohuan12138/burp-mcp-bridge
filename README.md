@@ -146,11 +146,12 @@ gradlew.bat fatJar
 {
   "mcpServers": {
     "burp-mcp": {
-      "url": "http://127.0.0.1:31337/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_TOKEN_FROM_BURP_PANEL"
-      }
-    }
+          "type": "http",
+          "url": "http://127.0.0.1:31337/mcp",
+          "headers": {
+            "X-Burp-MCP-Token": "9515e067fef3085883ff572afc728cab8e00"
+          }
+        }
   }
 }
 ```
