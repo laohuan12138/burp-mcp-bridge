@@ -101,19 +101,19 @@ gradlew.bat fatJar
 
 产物默认位于：
 
-- `build/libs/burp-mcp-bridge-0.1.0.jar`
-- `build/libs/burp-mcp-bridge-0.1.0-all.jar`
+- `build/libs/burp-mcp-bridge-1.2.0.jar`
+- `build/libs/burp-mcp-bridge-1.2.0-all.jar`
 
 推荐加载 fat jar：
 
-- `build/libs/burp-mcp-bridge-0.1.0-all.jar`
+- `build/libs/burp-mcp-bridge-1.2.0-all.jar`
 
 ## 安装到 Burp
 
 1. 构建 fat jar
 2. 打开 Burp `Extensions`
 3. 添加 `Java` 扩展
-4. 选择 `build/libs/burp-mcp-bridge-0.1.0-all.jar`
+4. 选择 `build/libs/burp-mcp-bridge-1.2.0-all.jar`
 5. 加载成功后，在 Burp 中打开：
    - `Burp MCP`
 6. 在 `Burp MCP` 顶层标签内切换：
