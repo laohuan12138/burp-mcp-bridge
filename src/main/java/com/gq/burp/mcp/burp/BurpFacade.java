@@ -20,6 +20,8 @@ import burp.api.montoya.scanner.AuditConfiguration;
 import burp.api.montoya.scanner.BuiltInAuditConfiguration;
 import burp.api.montoya.scanner.audit.Audit;
 import burp.api.montoya.scanner.audit.issues.AuditIssue;
+import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
+import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import com.gq.burp.mcp.config.RuntimeSettings;
 import com.gq.burp.mcp.model.HistoryEntry;
 import com.gq.burp.mcp.security.AuditLogger;
@@ -242,6 +244,47 @@ public class BurpFacade
             }
         }
         return hosts;
+    }
+
+    public boolean isInScope(String url)
+    {
+        if (url == null || url.isBlank())
+        {
+            return false;
+        }
+        try
+        {
+            return api.scope().isInScope(url);
+        }
+        catch (RuntimeException e)
+        {
+            return false;
+        }
+    }
+
+    public void addAiIssue(
+        String name,
+        String detail,
+        String remediation,
+        String baseUrl,
+        AuditIssueSeverity severity,
+        AuditIssueConfidence confidence,
+        List<HttpRequestResponse> requestResponses
+    )
+    {
+        AuditIssue issue = AuditIssue.auditIssue(
+            name,
+            detail,
+            remediation,
+            baseUrl,
+            severity,
+            confidence,
+            "Passive AI Scan",
+            "Passive AI Scan",
+            severity,
+            requestResponses == null ? List.of() : requestResponses
+        );
+        api.siteMap().add(issue);
     }
 
     public Map<String, Object> createCollaboratorSession(String label, String customData, boolean withoutServerLocation)

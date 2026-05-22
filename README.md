@@ -26,6 +26,7 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
 - [Burp 面板说明](#burp-面板说明)
 - [SQLite 接口索引](#sqlite-接口索引)
 - [接口聚合与实体关联](#接口聚合与实体关联)
+- [被动 AI 扫描](#被动-ai-扫描)
 - [Token 持久化](#token-持久化)
 - [调试与日志](#调试与日志)
 - [当前已知限制](#当前已知限制)
@@ -34,7 +35,7 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
 
 - Burp Montoya 扩展，加载后在 Burp 内启动本地 MCP 服务
 - 默认监听 `127.0.0.1:31337`
-- Burp 可视化面板：`Burp MCP`
+- Burp 可视化工作台：`Burp MCP`
 - MCP tools 分组：
   - `history.*`
   - `scope.list`
@@ -58,6 +59,11 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
   - 语义化路径参数示例与实体值观测
   - 跨 endpoint 的实体值索引
   - 轻量请求链 / 会话流分析
+- scope 内 endpoint 去重后的被动 AI 自主扫描
+- OpenAI-compatible / Anthropic-compatible 模型接入
+- 低风险自动执行与高风险审批挂起
+- Web 定向提示词路由与验证优先报告
+- 高价值发现同步为 Burp issues
   - Burp Collaborator OOB payload 与 interaction 轮询
   - 基于历史请求参数的自动 OOB 注入与回连轮询
   - 每次 OOB dispatch 独立 payload / session 的精确归因
@@ -108,7 +114,11 @@ gradlew.bat fatJar
 2. 打开 Burp `Extensions`
 3. 添加 `Java` 扩展
 4. 选择 `build/libs/burp-mcp-bridge-0.1.0-all.jar`
-5. 加载成功后，在 Burp 中打开 `Burp MCP` 面板
+5. 加载成功后，在 Burp 中打开：
+   - `Burp MCP`
+6. 在 `Burp MCP` 顶层标签内切换：
+   - `Bridge`
+   - `AI Scan`
 
 ## MCP 服务
 
@@ -144,6 +154,7 @@ gradlew.bat fatJar
 {
   "mcpServers": {
     "burp-mcp": {
+      "type": "http",
       "url": "http://127.0.0.1:31337/mcp",
       "headers": {
         "X-Burp-MCP-Token": "YOUR_TOKEN_FROM_BURP_PANEL"
@@ -205,6 +216,51 @@ mcp:{
 - MCP 调用日志
 - endpoint 索引状态
 - SQLite 搜索 / 清空 / 重建
+
+`Burp MCP` 顶层工作台下的 `AI Scan` 页面支持：
+
+- 总开关：
+  - `Enable passive AI scanning`
+- 模型接入：
+  - `Saved models`
+  - `Profile name`
+  - `Provider type`
+  - `Base URL`
+  - `API Key`
+  - `Model`
+  - `Temperature`
+  - `Max tokens`
+  - `Connect timeout / Read timeout`
+  - `Test Model`
+  - `Save / Update Profile`
+  - `Delete Profile`
+- 自动化策略：
+  - `READ_ONLY_ANALYSIS`
+  - `LOW_RISK_AUTO_WITH_APPROVAL`
+  - `FULL_AUTO`
+- 严谨模式：
+  - `Rigorous mode (verify with Burp requests before reporting findings)`
+- 调度与成本控制：
+  - `Max concurrency`
+  - `Per-host concurrency`
+  - `Dedupe window`
+  - `Rescan interval`
+  - `Max analyses per endpoint`
+- 结果与审批：
+  - `Sync high-value findings to Burp issues`
+  - `Require approval for high-risk actions`
+  - `Keep AI raw reasoning`
+- 运行状态：
+  - 自动模型可用性检测
+  - 实时状态摘要
+  - 会话 token 摘要卡片
+  - 按天 token 统计
+  - 按 profile token 统计
+  - 最近任务
+  - 待审批任务
+  - `Risk filter` / `Verification filter`
+  - 手动 `Run Sweep Now`
+  - `Approve Task` / `Reject Task`
 
 如果希望 AI 直接以高权限工作，可在面板中设置：
 
@@ -299,6 +355,154 @@ mcp:{
 
 这样 AI 可以直接把回连结果归因到具体参数和具体 dispatch，而不是只知道“这一轮某处触发了回连”。
 
+## 被动 AI 扫描
+
+被动 AI 扫描不是把每一条 history 都直接扔给模型，而是一个本地调度引擎：
+
+1. 监听 Burp history
+2. 只处理 scope 内目标
+3. 按 endpoint 聚合结果去重调度
+4. 自动补充 related history、entity sightings、轻量 request chain 上下文
+5. 根据接口形态挑选策略模板
+6. 调模型生成结构化分析结果
+7. 自动执行低风险动作
+8. 把高风险动作挂起等待人工审批
+9. 把高价值发现同步到 Burp issues
+
+当前提示词与测试路由已经升级成 Web 定向模式，不再只靠少量通用模板，而是按风险域组合提示词、验证计划和动作白名单。首版重点覆盖：
+
+- `authorization-idor`
+- `sqli-input-validation`
+- `download-path-traversal`
+- `ssrf-oob`
+- `upload-content-validation`
+- `auth-session-role-tenant`
+- `cloud-storage-metadata`
+- `container-internal-admin`
+
+设计原则：
+
+- 分层渐进
+- 验证优先
+- 云 / 容器相关提示词仅在明显命中特征时启用
+- 不把外部 skill 原文塞进 prompt，而是只吸收 Web 方法论
+
+模型看到的提示词现在分三层：
+
+1. `Base System Prompt`
+2. `Domain Prompt`
+3. `Method Prompt`
+
+固定输出字段也升级为：
+
+- `summary`
+- `endpointRisk`
+- `riskLabels`
+- `confidence`
+- `interestingParameters`
+- `attackSurfaceHints`
+- `proposedChecks`
+- `proposedActions`
+- `autoExecutableActions`
+- `approvalRequiredActions`
+- `verificationPlan`
+- `evidenceHints`
+- `reportableOnlyIf`
+
+任务结果里现在也会额外保留：
+
+- `relatedHistoryRefs`
+- `concreteUrlExamples`
+- `entitySightings`
+- `seedEntities`
+- `requestChain`
+- `replayOrder`
+
+也就是说，被动 AI 扫描现在看到的不是单个聚合接口的“静态截面”，而是会自动带上一小段真实对象和值的链路上下文。
+
+当前支持两类模型协议：
+
+- `OPENAI_COMPATIBLE`
+- `ANTHROPIC_COMPATIBLE`
+
+模型配置行为：
+
+- 当前表单配置会持久化保存，重启 Burp 后不会丢失
+- 可以保存多个具名模型配置并通过下拉框切换
+- 配置完整后，页面会自动检测当前模型是否可用
+- `Test Model` 也可以手动触发一次连通性测试，验证：
+  - 地址可达
+  - API Key 可用
+  - 模型能返回符合约定的 JSON
+
+严谨模式行为：
+
+- 开启后，被动 AI 扫描不会仅凭模型判断直接同步漏洞
+- 插件会先执行一轮 Burp 内的验证动作
+- 只有命中风险域要求的验证信号时，才会把发现同步成 Burp issue
+- 没有验证信号时，任务仍会保留在结果列表里，但不自动出漏洞报告
+- 如果任务发出了低风险 OOB 探针，插件会在后台继续轮询 Burp Collaborator；一旦看到 interaction，会自动回写到任务验证结果并重新评估是否可报告
+
+当前验证门槛示例：
+
+- `authorization-idor` / `auth-session-role-tenant`
+  - 需要看到访问边界差异，而不是仅仅存在 `id` 参数
+- `sqli-input-validation`
+  - 需要明显数据库错误或行为差异
+- `download-path-traversal`
+  - 需要文件内容或明确敏感对象内容
+- `ssrf-oob`
+  - 需要 Collaborator 回连或直接内部内容证据
+- `cloud-storage-metadata`
+  - 需要对象内容、元数据内容或明确授权缺失信号
+- `container-internal-admin`
+  - 需要内部管理面或敏感配置内容暴露
+
+调度约束：
+
+- 只分析具备价值的 endpoint：
+  - 有参数
+  - 或状态码异常
+  - 或路径带 `download/file/path/object/admin/export`
+- 同一 `fingerprintId` 在冷却窗口内不会重复大量分析
+- 只允许模型从插件定义的动作白名单中提议动作
+
+当前低风险自动动作白名单：
+
+- `replay_without_optional_header`
+- `swap_id_with_known_example`
+- `toggle_http_method`
+- `replace_download_like_param_with_safe_probe`
+- `replace_path_like_param_with_traversal_probe`
+- `start_single_oob_probe`
+- `send_single_low_impact_injection_probe`
+
+当前高风险动作会进入审批：
+
+- 批量 OOB
+- 激进 SQLi / RCE payload
+- 大范围对象枚举
+- 可能改变状态的写请求变异
+
+目前这套 Web 定向提示词和验证规则的方法论主要参考：
+
+- OWASP API Security
+- SQL injection verification practices
+- SSRF / OOB verification practices
+- Vulnerability verification / PoC validation workflow
+- 本地 `CyberSecuritySkills` / `CyberSecurity-Skills` 中与 Web 相关的路由和验证思路
+
+它们只作为方法论来源，不是插件运行时依赖。
+
+任务状态：
+
+- `QUEUED`
+- `RUNNING`
+- `COMPLETED`
+- `NEEDS_APPROVAL`
+- `ERROR`
+- `SUPPRESSED`
+
 ## Token 持久化
 
 `X-Burp-MCP-Token` 默认会持久化保存，不会因为 Burp 重启而自动变化。
@@ -337,6 +541,7 @@ mcp:{
 - 对异常 URL 的索引解析兼容增强
 - `request.send` / `repeater.*` 的 target 解析与回显
 - `history.search` / `endpoints.list` / `params.list` 等列表工具的分页返回
+- 被动 AI 扫描的任务调度、审批和 issue 同步状态面板
 
 ## 当前已知限制
 
@@ -344,12 +549,5 @@ mcp:{
 - 部分 Burp Scanner API 能力在某些 Burp 版本上可能受限
 - SQLite 当前按“当前 history 聚合结果”刷新，不是归档式长期资产库
 - 语义化路径参数命名目前基于启发式推断，不保证永远等于真实业务字段名
-
-
-## 后续方向
-
-- 更稳的 HTTP/2 -> HTTP/1.1 请求规范化
-- 更强的 Repeater/发包兼容处理
-- 更完整的 MCP tool schema 和返回结构
-- host/project 级索引隔离
-- 更长期的资产归档模式
+- 被动 AI 扫描首版仍以 endpoint 去重后的代表请求为主，不做全量逐条 history 深度回放
+- 高风险动作审批页当前以任务级审批为主，不是完整的多步骤人工编排台

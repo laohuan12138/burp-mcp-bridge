@@ -405,6 +405,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         String config = "{\n"
             + "  \"mcpServers\": {\n"
             + "    \"burp-mcp\": {\n"
+            + "      \"type\": \"http\",\n"
             + "      \"url\": \"" + url + "\",\n"
             + "      \"headers\": {\n"
             + "        \"X-Burp-MCP-Token\": \"" + token + "\"\n"

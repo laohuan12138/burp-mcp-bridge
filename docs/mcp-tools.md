@@ -1,6 +1,6 @@
 # Burp MCP Tools
 
-当前版本共 `26` 个工具，定义来源见 [McpHttpServer.java](/D:/Gq/code/web/bp/src/main/java/com/gq/burp/mcp/bridge/McpHttpServer.java:707)。
+当前版本共 `33` 个工具，定义来源见 [McpHttpServer.java](/D:/Gq/code/web/bp/src/main/java/com/gq/burp/mcp/bridge/McpHttpServer.java:707)。
 
 ## 通用约定
 
@@ -48,6 +48,55 @@
 }
 ```
 
+## 被动 AI 扫描页面
+
+除了 MCP tools，本插件还新增了一个独立的 Burp 页面：
+
+- `Burp MCP AI Scan`
+
+它不是新的 MCP tool，而是插件内部的被动 AI 扫描调度台，用来：
+
+- 监听 scope 内 history
+- 按 endpoint 去重调度 AI 分析
+- 管理低风险自动动作与高风险审批
+- 查看最近任务、错误和待审批项目
+- 同步高价值发现到 Burp issues
+
+当前支持的模型协议：
+
+- `OPENAI_COMPATIBLE`
+- `ANTHROPIC_COMPATIBLE`
+
+当前 AI Scan 的 Web 定向风险域包括：
+
+- `authorization-idor`
+- `sqli-input-validation`
+- `download-path-traversal`
+- `ssrf-oob`
+- `upload-content-validation`
+- `auth-session-role-tenant`
+- `cloud-storage-metadata`
+- `container-internal-admin`
+
+模型返回的关键字段除了原有的 `summary` / `endpointRisk`，还包括：
+
+- `riskLabels`
+- `confidence`
+- `attackSurfaceHints`
+- `proposedChecks`
+- `verificationPlan`
+- `reportableOnlyIf`
+
+严谨模式下，只有命中这些风险域各自的验证条件，结果才会自动同步为 Burp issue。
+
+如果任务里触发了 `start_single_oob_probe`，插件还会在后台持续轮询对应 Collaborator session；一旦出现 interaction，任务的 `verificationConfirmed` 和 `verificationSummary` 会自动更新，不需要再手动补查一次。
+
+自动化策略：
+
+- `READ_ONLY_ANALYSIS`
+- `LOW_RISK_AUTO_WITH_APPROVAL`
+- `FULL_AUTO`
+
 ## 工具总览
 
 | 分组 | 数量 |
@@ -63,7 +112,7 @@
 | `entity.map` | 1 |
 | `request.*` | 3 |
 | `repeater.*` | 2 |
-| `scan.*` | 5 |
+| `scan.*` | 7 |
 | `export.*` | 2 |
 | `report.summary` | 1 |
 | `workflow.*` | 3 |

@@ -2,13 +2,18 @@ package com.gq.burp.mcp;
 
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
+import com.gq.burp.mcp.ai.PassiveAiScanOrchestrator;
 import com.gq.burp.mcp.bridge.McpHttpServer;
 import com.gq.burp.mcp.burp.BurpFacade;
 import com.gq.burp.mcp.config.PluginConfig;
 import com.gq.burp.mcp.config.RuntimeSettings;
+import com.gq.burp.mcp.core.TrafficIntelligenceService;
 import com.gq.burp.mcp.security.AuditLogger;
 import com.gq.burp.mcp.security.PolicyEngine;
+import com.gq.burp.mcp.ui.BurpMcpAiScanPanel;
 import com.gq.burp.mcp.ui.BurpMcpSuitePanel;
+import com.gq.burp.mcp.ui.BurpMcpWorkspacePanel;
+import com.gq.burp.mcp.util.Jsons;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -16,6 +21,7 @@ import java.nio.file.Paths;
 public class BurpMcpExtension implements BurpExtension
 {
     private McpHttpServer server;
+    private PassiveAiScanOrchestrator passiveAiScanOrchestrator;
 
     @Override
     public void initialize(MontoyaApi api)
@@ -28,7 +34,9 @@ public class BurpMcpExtension implements BurpExtension
         PolicyEngine policyEngine = new PolicyEngine(config, runtimeSettings);
         AuditLogger auditLogger = new AuditLogger();
         BurpFacade burpFacade = new BurpFacade(api, auditLogger, runtimeSettings);
+        TrafficIntelligenceService trafficIntelligenceService = new TrafficIntelligenceService(config, Jsons.MAPPER);
         server = new McpHttpServer(config, runtimeSettings, policyEngine, auditLogger, burpFacade, api.extension().filename());
+        passiveAiScanOrchestrator = new PassiveAiScanOrchestrator(runtimeSettings, burpFacade, trafficIntelligenceService, auditLogger);
         BurpMcpSuitePanel panel = new BurpMcpSuitePanel(
             config,
             runtimeSettings,
@@ -41,16 +49,35 @@ public class BurpMcpExtension implements BurpExtension
             server::clearRecentCallLogs,
             auditLogger::recentEvents
         );
+        BurpMcpAiScanPanel aiScanPanel = new BurpMcpAiScanPanel(
+            runtimeSettings,
+            passiveAiScanOrchestrator::statusSnapshot,
+            passiveAiScanOrchestrator::recentTasksSnapshot,
+            passiveAiScanOrchestrator::pendingApprovalsSnapshot,
+            passiveAiScanOrchestrator::forceSweep,
+            passiveAiScanOrchestrator::approveTask,
+            passiveAiScanOrchestrator::rejectTask
+        );
+        BurpMcpWorkspacePanel workspacePanel = new BurpMcpWorkspacePanel(
+            panel.suiteTabComponent(),
+            aiScanPanel.uiComponent()
+        );
         server.start();
-        api.userInterface().registerSuiteTab("Burp MCP", panel.suiteTabComponent());
-        api.userInterface().registerSettingsPanel(panel);
+        passiveAiScanOrchestrator.start();
+        api.userInterface().registerSuiteTab("Burp MCP", workspacePanel.uiComponent());
+        api.userInterface().applyThemeToComponent(workspacePanel.uiComponent());
         api.userInterface().applyThemeToComponent(panel.uiComponent());
+        api.userInterface().applyThemeToComponent(aiScanPanel.uiComponent());
 
         api.extension().registerUnloadingHandler(() ->
         {
             if (server != null)
             {
                 server.stop();
+            }
+            if (passiveAiScanOrchestrator != null)
+            {
+                passiveAiScanOrchestrator.stop();
             }
         });
 
