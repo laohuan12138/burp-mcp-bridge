@@ -12,6 +12,7 @@ import com.gq.burp.mcp.model.HistoryEntry;
 import com.gq.burp.mcp.model.ParamDescriptor;
 import com.gq.burp.mcp.model.ResponseDescriptor;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Collections;
@@ -20,7 +21,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.net.URI;
 import java.util.regex.Pattern;
 
 public class TrafficIntelligenceService
@@ -252,15 +252,66 @@ public class TrafficIntelligenceService
         for (ParsedHttpParameter parameter : request.parameters())
         {
             String key = parameter.type() + ":" + parameter.name();
+            String safeName = sanitizeDescriptorName(parameter.name(), "param");
             ParamDescriptor descriptor = aggregate.getParams().computeIfAbsent(
                 key,
-                ignored -> new ParamDescriptor(parameter.name(), parameter.type().toString(), inferValueType(parameter.value()), isSensitive(parameter.name()))
+                ignored -> new ParamDescriptor(safeName, parameter.type().toString(), inferValueType(parameter.value()), isSensitive(parameter.name()))
             );
             if (descriptor.getExamples().size() < 5)
             {
                 descriptor.getExamples().add(parameter.value());
             }
         }
+    }
+
+    private String sanitizeDescriptorName(String rawName, String fallback)
+    {
+        if (rawName == null)
+        {
+            return fallback;
+        }
+        String trimmed = rawName.trim();
+        if (trimmed.isBlank())
+        {
+            return fallback;
+        }
+        StringBuilder cleaned = new StringBuilder();
+        int readableCount = 0;
+        for (int index = 0; index < trimmed.length(); index++)
+        {
+            char current = trimmed.charAt(index);
+            if (Character.isISOControl(current))
+            {
+                continue;
+            }
+            if (isReadableNameChar(current))
+            {
+                cleaned.append(current);
+                readableCount++;
+            }
+        }
+
+        String candidate = cleaned.toString().trim();
+        if (candidate.isBlank())
+        {
+            return fallback;
+        }
+        if (readableCount < Math.max(2, trimmed.length() / 3))
+        {
+            return fallback;
+        }
+        return candidate;
+    }
+
+    private boolean isReadableNameChar(char value)
+    {
+        return Character.isLetterOrDigit(value)
+            || value == '_'
+            || value == '-'
+            || value == '.'
+            || value == '$'
+            || value == '['
+            || value == ']';
     }
 
     private ResponseDescriptor describeResponse(HistoryEntry entry)
@@ -484,23 +535,15 @@ public class TrafficIntelligenceService
         }
         try
         {
-            return HttpRequest.httpRequestFromUrl(sanitizeUrl(entry.getUrl())).withMethod(entry.getMethod());
+            ParsedUrlParts parts = parseUrlParts(entry.getUrl());
+            String baseUrl = (parts.secure() ? "https://" : "http://") + parts.host()
+                + ((parts.secure() && parts.port() == 443) || (!parts.secure() && parts.port() == 80) ? "" : ":" + parts.port())
+                + parts.pathAndQuery();
+            return HttpRequest.httpRequestFromUrl(baseUrl).withMethod(entry.getMethod());
         }
         catch (RuntimeException ignored)
         {
-            String path = "/";
-            if (entry.getRequestRaw() != null)
-            {
-                String[] lines = entry.getRequestRaw().split("\\r?\\n", 2);
-                if (lines.length > 0)
-                {
-                    String[] parts = lines[0].split(" ");
-                    if (parts.length >= 2 && !parts[1].isBlank())
-                    {
-                        path = parts[1];
-                    }
-                }
-            }
+            String path = extractRequestTarget(entry);
             return HttpRequest.httpRequest(service, entry.getMethod() + " " + path + " HTTP/1.1\r\nHost: " + entry.getHost() + "\r\n\r\n");
         }
     }
@@ -509,10 +552,8 @@ public class TrafficIntelligenceService
     {
         try
         {
-            URI uri = URI.create(sanitizeUrl(entry.getUrl()));
-            boolean secure = "https".equalsIgnoreCase(uri.getScheme());
-            int port = uri.getPort() == -1 ? (secure ? 443 : 80) : uri.getPort();
-            return HttpService.httpService(uri.getHost(), port, secure);
+            ParsedUrlParts parts = parseUrlParts(entry.getUrl());
+            return HttpService.httpService(parts.host(), parts.port(), parts.secure());
         }
         catch (RuntimeException ignored)
         {
@@ -521,15 +562,144 @@ public class TrafficIntelligenceService
         }
     }
 
-    private String sanitizeUrl(String value)
+    private String extractRequestTarget(HistoryEntry entry)
     {
-        if (value == null)
+        if (entry.getRequestRaw() != null)
         {
-            return "";
+            String[] lines = entry.getRequestRaw().split("\\r?\\n", 2);
+            if (lines.length > 0)
+            {
+                String[] parts = lines[0].split(" ");
+                if (parts.length >= 2 && !parts[1].isBlank())
+                {
+                    return parts[1];
+                }
+            }
         }
-        return value
-            .replace("{", "%7B")
-            .replace("}", "%7D")
-            .replace(" ", "%20");
+        try
+        {
+            return parseUrlParts(entry.getUrl()).pathAndQuery();
+        }
+        catch (RuntimeException ignored)
+        {
+            return "/";
+        }
+    }
+
+    private ParsedUrlParts parseUrlParts(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            throw new IllegalArgumentException("URL is blank");
+        }
+
+        int schemeSeparator = value.indexOf("://");
+        if (schemeSeparator <= 0)
+        {
+            throw new IllegalArgumentException("URL is missing scheme");
+        }
+
+        String scheme = value.substring(0, schemeSeparator).toLowerCase(Locale.ROOT);
+        boolean secure = "https".equals(scheme);
+        int authorityStart = schemeSeparator + 3;
+        int pathStart = value.length();
+        for (char delimiter : new char[]{'/', '?', '#'})
+        {
+            int index = value.indexOf(delimiter, authorityStart);
+            if (index >= 0 && index < pathStart)
+            {
+                pathStart = index;
+            }
+        }
+
+        String authority = value.substring(authorityStart, pathStart);
+        if (authority.isBlank())
+        {
+            throw new IllegalArgumentException("URL authority is blank");
+        }
+
+        String host = authority;
+        int port = secure ? 443 : 80;
+        if (authority.startsWith("["))
+        {
+            int closeIndex = authority.indexOf(']');
+            if (closeIndex > 0)
+            {
+                host = authority.substring(0, closeIndex + 1);
+                if (closeIndex + 1 < authority.length() && authority.charAt(closeIndex + 1) == ':')
+                {
+                    port = parsePort(authority.substring(closeIndex + 2), port);
+                }
+            }
+        }
+        else
+        {
+            int colon = authority.lastIndexOf(':');
+            if (colon > 0 && authority.indexOf(':') == colon)
+            {
+                host = authority.substring(0, colon);
+                port = parsePort(authority.substring(colon + 1), port);
+            }
+        }
+
+        String pathAndQuery = pathStart < value.length() ? value.substring(pathStart) : "/";
+        if (pathAndQuery.isBlank())
+        {
+            pathAndQuery = "/";
+        }
+
+        return new ParsedUrlParts(host, port, secure, sanitizeRequestTarget(pathAndQuery));
+    }
+
+    private int parsePort(String raw, int fallback)
+    {
+        try
+        {
+            return Integer.parseInt(raw);
+        }
+        catch (NumberFormatException ignored)
+        {
+            return fallback;
+        }
+    }
+
+    private String sanitizeRequestTarget(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return "/";
+        }
+        StringBuilder builder = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++)
+        {
+            char ch = value.charAt(index);
+            if (isSafeRequestTargetChar(ch))
+            {
+                builder.append(ch);
+            }
+            else
+            {
+                byte[] bytes = String.valueOf(ch).getBytes(StandardCharsets.UTF_8);
+                for (byte b : bytes)
+                {
+                    builder.append('%');
+                    builder.append(String.format("%02X", b));
+                }
+            }
+        }
+        return builder.toString();
+    }
+
+    private boolean isSafeRequestTargetChar(char ch)
+    {
+        if (Character.isLetterOrDigit(ch))
+        {
+            return true;
+        }
+        return "-._~:/?#[\\]@!$&'()*+,;=%".indexOf(ch) >= 0;
+    }
+
+    private record ParsedUrlParts(String host, int port, boolean secure, String pathAndQuery)
+    {
     }
 }

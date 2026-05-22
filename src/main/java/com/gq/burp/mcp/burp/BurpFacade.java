@@ -1,6 +1,15 @@
 package com.gq.burp.mcp.burp;
 
 import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.collaborator.CollaboratorClient;
+import burp.api.montoya.collaborator.CollaboratorPayload;
+import burp.api.montoya.collaborator.CollaboratorServer;
+import burp.api.montoya.collaborator.DnsDetails;
+import burp.api.montoya.collaborator.HttpDetails;
+import burp.api.montoya.collaborator.Interaction;
+import burp.api.montoya.collaborator.InteractionFilter;
+import burp.api.montoya.collaborator.PayloadOption;
+import burp.api.montoya.collaborator.SmtpDetails;
 import burp.api.montoya.http.HttpMode;
 import burp.api.montoya.http.HttpService;
 import burp.api.montoya.http.RequestOptions;
@@ -22,6 +31,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,6 +45,7 @@ public class BurpFacade
     private final AuditLogger auditLogger;
     private final RuntimeSettings runtimeSettings;
     private final ScanTaskRegistry scanTaskRegistry = new ScanTaskRegistry();
+    private final Map<String, CollaboratorSession> collaboratorSessions = new ConcurrentHashMap<>();
     private volatile List<HistoryEntry> cachedHistory = List.of();
     private volatile long lastHistoryRefreshEpochMs;
     private volatile String lastHistoryError = "";
@@ -230,6 +244,90 @@ public class BurpFacade
         return hosts;
     }
 
+    public Map<String, Object> createCollaboratorSession(String label, String customData, boolean withoutServerLocation)
+    {
+        CollaboratorClient client = api.collaborator().createClient();
+        CollaboratorPayload payload = withoutServerLocation
+            ? client.generatePayload(customData == null || customData.isBlank() ? label : customData, PayloadOption.WITHOUT_SERVER_LOCATION)
+            : client.generatePayload(customData == null || customData.isBlank() ? label : customData);
+
+        String sessionId = "collab-" + UUID.randomUUID();
+        String payloadValue = payload.toString();
+        String effectiveLabel = label == null || label.isBlank() ? sessionId : label;
+        CollaboratorSession session = new CollaboratorSession(
+            sessionId,
+            effectiveLabel,
+            payloadValue,
+            customData == null ? "" : customData,
+            Instant.now(),
+            client
+        );
+        collaboratorSessions.put(sessionId, session);
+        auditLogger.log("collaborator.generate_payload", "create-collaborator-session", payloadValue, true);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("sessionId", sessionId);
+        result.put("label", effectiveLabel);
+        result.put("payload", payloadValue);
+        result.put("customData", session.customData());
+        result.put("secretKey", client.getSecretKey().toString());
+        result.put("server", describeCollaboratorServer(payload.server()));
+        result.put("createdAt", session.createdAt());
+        return result;
+    }
+
+    public List<Map<String, Object>> collaboratorSessions()
+    {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (CollaboratorSession session : collaboratorSessions.values())
+        {
+            result.add(describeCollaboratorSession(session));
+        }
+        result.sort((left, right) -> String.valueOf(right.get("createdAt")).compareTo(String.valueOf(left.get("createdAt"))));
+        return result;
+    }
+
+    public Map<String, Object> collaboratorPoll(String sessionId, String payloadFilter)
+    {
+        CollaboratorSession session = collaboratorSessions.get(sessionId);
+        if (session == null)
+        {
+            throw new IllegalArgumentException("Unknown collaborator session: " + sessionId);
+        }
+
+        List<Interaction> interactions;
+        if (payloadFilter != null && !payloadFilter.isBlank())
+        {
+            interactions = session.client().getInteractions(InteractionFilter.interactionPayloadFilter(payloadFilter));
+        }
+        else
+        {
+            interactions = session.client().getAllInteractions();
+        }
+
+        Set<String> seenIds = session.seenInteractionIds();
+        List<Map<String, Object>> items = new ArrayList<>();
+        int newCount = 0;
+        for (Interaction interaction : interactions)
+        {
+            String interactionId = interaction.id().toString();
+            boolean isNew = seenIds.add(interactionId);
+            if (isNew)
+            {
+                newCount++;
+            }
+            items.add(describeInteraction(interaction, isNew));
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("session", describeCollaboratorSession(session));
+        result.put("payloadFilter", payloadFilter == null ? "" : payloadFilter);
+        result.put("newCount", newCount);
+        result.put("interactionCount", items.size());
+        result.put("interactions", items);
+        return result;
+    }
+
     public Map<String, Object> status()
     {
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -241,6 +339,76 @@ public class BurpFacade
         payload.put("lastHistoryRefreshEpochMs", lastHistoryRefreshEpochMs);
         payload.put("lastHistoryError", lastHistoryError);
         payload.put("activeScanTasks", scanTaskRegistry.size());
+        payload.put("collaboratorSessions", collaboratorSessions.size());
+        return payload;
+    }
+
+    private Map<String, Object> describeCollaboratorSession(CollaboratorSession session)
+    {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("sessionId", session.sessionId());
+        payload.put("label", session.label());
+        payload.put("payload", session.payload());
+        payload.put("customData", session.customData());
+        payload.put("createdAt", session.createdAt());
+        payload.put("interactionCount", session.seenInteractionIds().size());
+        payload.put("server", describeCollaboratorServer(Optional.ofNullable(session.client().server())));
+        return payload;
+    }
+
+    private Map<String, Object> describeCollaboratorServer(Optional<CollaboratorServer> server)
+    {
+        CollaboratorServer resolved = server.orElse(null);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("address", resolved == null ? "" : resolved.address());
+        payload.put("literalAddress", resolved != null && resolved.isLiteralAddress());
+        payload.put("available", resolved != null);
+        return payload;
+    }
+
+    private Map<String, Object> describeInteraction(Interaction interaction, boolean isNew)
+    {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", interaction.id().toString());
+        payload.put("type", interaction.type().toString());
+        payload.put("timestamp", interaction.timeStamp());
+        payload.put("clientIp", interaction.clientIp() == null ? "" : interaction.clientIp().getHostAddress());
+        payload.put("clientPort", interaction.clientPort());
+        payload.put("customData", interaction.customData().orElse(""));
+        payload.put("isNew", isNew);
+
+        interaction.dnsDetails().ifPresent(details -> payload.put("dns", describeDnsDetails(details)));
+        interaction.httpDetails().ifPresent(details -> payload.put("http", describeHttpDetails(details)));
+        interaction.smtpDetails().ifPresent(details -> payload.put("smtp", describeSmtpDetails(details)));
+        return payload;
+    }
+
+    private Map<String, Object> describeDnsDetails(DnsDetails details)
+    {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("queryType", details.queryType().toString());
+        payload.put("query", details.query().toString());
+        return payload;
+    }
+
+    private Map<String, Object> describeHttpDetails(HttpDetails details)
+    {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("protocol", details.protocol().toString());
+        HttpRequestResponse requestResponse = details.requestResponse();
+        if (requestResponse != null)
+        {
+            payload.put("request", requestResponse.request() == null ? "" : requestResponse.request().toString());
+            payload.put("response", requestResponse.hasResponse() && requestResponse.response() != null ? requestResponse.response().toString() : "");
+        }
+        return payload;
+    }
+
+    private Map<String, Object> describeSmtpDetails(SmtpDetails details)
+    {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("protocol", details.protocol().toString());
+        payload.put("conversation", details.conversation());
         return payload;
     }
 
@@ -327,5 +495,21 @@ public class BurpFacade
     private boolean isLikelySecurePort(int port)
     {
         return port == 443 || port == 8443 || port == 9443 || port == 4430;
+    }
+
+    private record CollaboratorSession(
+        String sessionId,
+        String label,
+        String payload,
+        String customData,
+        Instant createdAt,
+        CollaboratorClient client,
+        Set<String> seenInteractionIds
+    )
+    {
+        private CollaboratorSession(String sessionId, String label, String payload, String customData, Instant createdAt, CollaboratorClient client)
+        {
+            this(sessionId, label, payload, customData, createdAt, client, ConcurrentHashMap.newKeySet());
+        }
     }
 }

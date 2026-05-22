@@ -4,6 +4,7 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.HttpService;
 import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.params.ParsedHttpParameter;
 import com.gq.burp.mcp.burp.BurpFacade;
 import com.gq.burp.mcp.config.PluginConfig;
 import com.gq.burp.mcp.config.RuntimeSettings;
@@ -36,11 +37,14 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -70,6 +74,7 @@ public class McpHttpServer
     private volatile String lastError = "";
     private final List<Map<String, Object>> recentErrors = Collections.synchronizedList(new ArrayList<Map<String, Object>>());
     private final List<Map<String, Object>> recentCalls = Collections.synchronizedList(new ArrayList<Map<String, Object>>());
+    private final Map<String, OobScanRun> oobScanRuns = Collections.synchronizedMap(new LinkedHashMap<String, OobScanRun>());
     private final ThreadLocal<Map<String, Object>> requestLogContext = new ThreadLocal<Map<String, Object>>();
     private final ThreadLocal<Object> currentRequestId = new ThreadLocal<Object>();
 
@@ -524,13 +529,36 @@ public class McpHttpServer
                     arguments,
                     authMap(endpointMap)
                 ));
+            case "collaborator.generate_payload":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.ACTIVE_SECURITY, true);
+                return success(toolName, List.of(), collaboratorGenerate(arguments));
+            case "collaborator.sessions":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
+                return success(toolName, List.of(), paginateList(
+                    toolName,
+                    arguments,
+                    burpFacade == null ? List.of() : burpFacade.collaboratorSessions()
+                ));
+            case "collaborator.poll":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
+                return success(toolName, List.of(), collaboratorPoll(arguments));
+            case "entity.map":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
+                history = history(history);
+                endpointMap = endpointMap(endpointMap, history);
+                return success(toolName, history, paginateList(
+                    toolName,
+                    arguments,
+                    entityMap(endpointMap, arguments)
+                ));
             case "request.replay":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.OPERATOR, true);
                 history = history(history);
                 return replayFromHistory(history, String.valueOf(arguments.get("requestId")), toolName);
             case "request.send":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.OPERATOR, true);
-                return sendRawOrMutated(arguments, toolName);
+                history = history(history);
+                return sendRawOrMutated(history, arguments, toolName);
             case "request.mutate":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.OPERATOR, true);
                 history = history(history);
@@ -550,6 +578,10 @@ public class McpHttpServer
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.ACTIVE_SECURITY, true);
                 history = history(history);
                 return startScan(history, String.valueOf(arguments.get("requestId")), toolName);
+            case "scan.oob_start":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.ACTIVE_SECURITY, true);
+                history = history(history);
+                return startOobScan(history, arguments, toolName);
             case "scan.batch_start":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.ACTIVE_SECURITY, true);
                 history = history(history);
@@ -557,6 +589,9 @@ public class McpHttpServer
             case "scan.status":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
                 return success(toolName, List.of(), burpFacade == null ? Map.of("message", "Burp unavailable") : burpFacade.taskStatus(String.valueOf(arguments.get("taskId"))));
+            case "scan.oob_status":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
+                return success(toolName, List.of(), collaboratorPoll(arguments));
             case "scan.stop":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.ACTIVE_SECURITY, true);
                 if (burpFacade != null)
@@ -583,6 +618,10 @@ public class McpHttpServer
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.OPERATOR, true);
                 history = history(history);
                 return success(toolName, history, loginContext(history));
+            case "workflow.request_chain":
+                policyEngine.checkToolAccess(context, toolName, AccessLevel.READ_ONLY, false);
+                history = history(history);
+                return success(toolName, history, requestChain(history, arguments));
             case "workflow.regression_pack":
                 policyEngine.checkToolAccess(context, toolName, AccessLevel.OPERATOR, true);
                 history = history(history);
@@ -627,7 +666,7 @@ public class McpHttpServer
         ));
     }
 
-    private Map<String, Object> sendRawOrMutated(Map<String, Object> arguments, String toolName)
+    private Map<String, Object> sendRawOrMutated(List<HistoryEntry> history, Map<String, Object> arguments, String toolName)
     {
         HttpRequest request;
         HttpService service;
@@ -636,9 +675,15 @@ public class McpHttpServer
             request = rawRequestToHttpRequest(arguments);
             service = request.httpService();
         }
+        else if (arguments.containsKey("requestId"))
+        {
+            HistoryEntry entry = findHistory(history, String.valueOf(arguments.get("requestId")));
+            request = requestFromEntry(entry);
+            service = request.httpService();
+        }
         else
         {
-            throw new IllegalArgumentException("request.send currently requires rawRequest");
+            throw new IllegalArgumentException("request.send requires rawRequest or requestId");
         }
 
         @SuppressWarnings("unchecked")
@@ -807,6 +852,109 @@ public class McpHttpServer
         return success(toolName, history, Map.of("taskId", taskId));
     }
 
+    private Map<String, Object> startOobScan(List<HistoryEntry> history, Map<String, Object> arguments, String toolName)
+    {
+        if (burpFacade == null)
+        {
+            return success(toolName, history, Map.of("message", "Burp unavailable"));
+        }
+
+        HistoryEntry entry = findHistory(history, String.valueOf(arguments.get("requestId")));
+        HttpRequest baseRequest = requestFromEntry(entry);
+        policyEngine.checkTarget(toolName, baseRequest.url(), AccessLevel.ACTIVE_SECURITY, true);
+
+        String baseLabel = defaultIfBlank(stringArg(arguments, "label"), "oob-" + entry.getId());
+        String customData = stringArg(arguments, "customData");
+        boolean withoutServerLocation = booleanArg(arguments, "withoutServerLocation", false);
+        String injectionMode = defaultIfBlank(stringArg(arguments, "injectionMode"), "append");
+        List<String> requestedNames = stringListArg(arguments, "parameterNames");
+        List<String> requestedTypes = stringListArg(arguments, "parameterTypes");
+        String oobScanId = "oob-" + UUID.randomUUID();
+
+        List<Map<String, Object>> dispatched = new ArrayList<>();
+        List<OobDispatchRecord> records = new ArrayList<>();
+        int dispatchIndex = 0;
+        for (ParsedHttpParameter parameter : baseRequest.parameters())
+        {
+            if (!matchesOobParameterSelection(parameter, requestedNames, requestedTypes))
+            {
+                continue;
+            }
+
+            String dispatchId = oobScanId + "-dispatch-" + dispatchIndex;
+            String sessionLabel = buildOobDispatchLabel(baseLabel, parameter, dispatchIndex);
+            String sessionCustomData = buildOobDispatchCustomData(customData, entry, parameter, dispatchId);
+            Map<String, Object> session = burpFacade.createCollaboratorSession(
+                sessionLabel,
+                sessionCustomData,
+                withoutServerLocation
+            );
+            String payload = String.valueOf(session.get("payload"));
+            String mutatedValue = mutateParameterValue(parameter.value(), payload, injectionMode);
+            HttpRequest mutated = baseRequest.withUpdatedParameters(
+                burp.api.montoya.http.message.params.HttpParameter.parameter(
+                    parameter.name(),
+                    mutatedValue,
+                    parameter.type()
+                )
+            );
+            mutated = ensureBoundService(mutated, baseRequest.httpService());
+
+            Map<String, Object> injection = new LinkedHashMap<>();
+            injection.put("dispatchId", dispatchId);
+            injection.put("name", parameter.name());
+            injection.put("type", parameter.type().toString());
+            injection.put("originalValue", truncateForReport(parameter.value(), 120));
+            injection.put("mutatedValue", truncateForReport(mutatedValue, 160));
+            HttpRequestResponse response = burpFacade.replay(mutated);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("dispatchId", dispatchId);
+            row.put("session", session);
+            row.put("payload", payload);
+            row.put("request", redactor.redactRequest(mutated));
+            row.put("responseMeta", describeResponse(response == null ? null : response.response()));
+            row.put("resolvedTarget", describeService(mutated.httpService()));
+            row.put("injection", injection);
+            dispatched.add(row);
+            records.add(new OobDispatchRecord(
+                dispatchId,
+                String.valueOf(session.get("sessionId")),
+                payload,
+                parameter.name(),
+                parameter.type().toString(),
+                mutated.url()
+            ));
+            dispatchIndex++;
+        }
+
+        if (dispatched.isEmpty())
+        {
+            throw new IllegalArgumentException("No injectable parameters matched for OOB scan");
+        }
+
+        auditLogger.log(toolName, "oob-start", entry.getUrl(), true);
+        OobScanRun run = new OobScanRun(
+            oobScanId,
+            entry.getId(),
+            entry.getUrl(),
+            java.time.Instant.now(),
+            injectionMode,
+            records
+        );
+        oobScanRuns.put(oobScanId, run);
+
+        Map<String, Object> payloadMap = new LinkedHashMap<>();
+        payloadMap.put("oobScanId", oobScanId);
+        payloadMap.put("requestId", entry.getId());
+        payloadMap.put("seedUrl", entry.getUrl());
+        payloadMap.put("label", baseLabel);
+        payloadMap.put("injectionMode", injectionMode);
+        payloadMap.put("dispatchCount", dispatched.size());
+        payloadMap.put("sessions", describeOobScanSessions(run));
+        payloadMap.put("dispatches", dispatched);
+        return success(toolName, history, payloadMap);
+    }
+
     private Map<String, Object> startBatchScan(List<HistoryEntry> history, Map<String, Object> arguments, String toolName)
     {
         String host = String.valueOf(arguments.getOrDefault("host", ""));
@@ -870,6 +1018,193 @@ public class McpHttpServer
             ));
         }
         return result;
+    }
+
+    private Map<String, Object> collaboratorGenerate(Map<String, Object> arguments)
+    {
+        if (burpFacade == null)
+        {
+            return Map.of("message", "Burp unavailable");
+        }
+        String label = stringArg(arguments, "label");
+        String customData = stringArg(arguments, "customData");
+        boolean withoutServerLocation = booleanArg(arguments, "withoutServerLocation", false);
+        return burpFacade.createCollaboratorSession(label, customData, withoutServerLocation);
+    }
+
+    private Map<String, Object> collaboratorPoll(Map<String, Object> arguments)
+    {
+        if (burpFacade == null)
+        {
+            return Map.of("message", "Burp unavailable");
+        }
+        String oobScanId = stringArg(arguments, "oobScanId");
+        if (oobScanId != null && !oobScanId.isBlank())
+        {
+            return oobScanStatus(oobScanId, stringArg(arguments, "payload"));
+        }
+        String sessionId = stringArg(arguments, "sessionId");
+        if (sessionId == null || sessionId.isBlank())
+        {
+            throw new IllegalArgumentException("sessionId or oobScanId is required");
+        }
+        return burpFacade.collaboratorPoll(
+            sessionId,
+            stringArg(arguments, "payload")
+        );
+    }
+
+    private Map<String, Object> oobScanStatus(String oobScanId, String payloadFilter)
+    {
+        OobScanRun run = oobScanRuns.get(oobScanId);
+        if (run == null)
+        {
+            throw new IllegalArgumentException("Unknown OOB scan id: " + oobScanId);
+        }
+
+        List<Map<String, Object>> sessions = new ArrayList<>();
+        int totalNewCount = 0;
+        int totalInteractionCount = 0;
+        for (OobDispatchRecord record : run.dispatches())
+        {
+            Map<String, Object> sessionResult = burpFacade.collaboratorPoll(record.sessionId(), payloadFilter);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("dispatchId", record.dispatchId());
+            row.put("parameterName", record.parameterName());
+            row.put("parameterType", record.parameterType());
+            row.put("payload", record.payload());
+            row.put("url", record.url());
+            row.put("session", sessionResult.get("session"));
+            row.put("newCount", sessionResult.get("newCount"));
+            row.put("interactionCount", sessionResult.get("interactionCount"));
+            row.put("interactions", sessionResult.get("interactions"));
+            sessions.add(row);
+            totalNewCount += intValue(sessionResult.get("newCount"));
+            totalInteractionCount += intValue(sessionResult.get("interactionCount"));
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("oobScanId", run.oobScanId());
+        result.put("requestId", run.requestId());
+        result.put("seedUrl", run.seedUrl());
+        result.put("createdAt", run.createdAt());
+        result.put("injectionMode", run.injectionMode());
+        result.put("dispatchCount", run.dispatches().size());
+        result.put("newCount", totalNewCount);
+        result.put("interactionCount", totalInteractionCount);
+        result.put("sessions", sessions);
+        return result;
+    }
+
+    private List<Map<String, Object>> entityMap(Map<String, EndpointAggregate> endpointMap, Map<String, Object> arguments)
+    {
+        String nameLike = normalizeFilter(stringArg(arguments, "nameLike"));
+        String valueLike = normalizeFilter(stringArg(arguments, "valueLike"));
+        String locationFilter = normalizeFilter(stringArg(arguments, "location"));
+
+        Map<String, GlobalEntityAccumulator> global = new LinkedHashMap<>();
+        for (EndpointAggregate aggregate : endpointMap.values())
+        {
+            for (EntitySightingAccumulator sighting : collectEntitySightingAccumulators(aggregate))
+            {
+                if (nameLike != null && !sighting.name().toLowerCase(Locale.ROOT).contains(nameLike))
+                {
+                    continue;
+                }
+                if (valueLike != null && !sighting.value().toLowerCase(Locale.ROOT).contains(valueLike))
+                {
+                    continue;
+                }
+                if (locationFilter != null && sighting.locations().stream().noneMatch(item -> item.toLowerCase(Locale.ROOT).contains(locationFilter)))
+                {
+                    continue;
+                }
+
+                String key = sighting.name() + "|" + sighting.value();
+                GlobalEntityAccumulator accumulator = global.computeIfAbsent(
+                    key,
+                    ignored -> new GlobalEntityAccumulator(sighting.name(), sighting.value(), sighting.valueType())
+                );
+                accumulator.add(aggregate, sighting);
+            }
+        }
+
+        List<Map<String, Object>> payload = new ArrayList<>();
+        global.values().stream()
+            .sorted(Comparator
+                .comparingInt(GlobalEntityAccumulator::endpointCount).reversed()
+                .thenComparing(GlobalEntityAccumulator::historyCount, Comparator.reverseOrder())
+                .thenComparing(GlobalEntityAccumulator::name))
+            .forEach(item -> payload.add(item.toMap()));
+        return payload;
+    }
+
+    private Map<String, Object> requestChain(List<HistoryEntry> history, Map<String, Object> arguments)
+    {
+        HistoryEntry seed = findHistory(history, String.valueOf(arguments.get("requestId")));
+        int maxDepth = Math.max(1, Math.min(4, intArg(arguments, "maxDepth", 2)));
+        int maxNodes = Math.max(1, Math.min(50, intArg(arguments, "maxNodes", 20)));
+
+        Map<String, List<ObservedEntity>> observationsByHistoryId = new LinkedHashMap<>();
+        for (HistoryEntry entry : history)
+        {
+            observationsByHistoryId.put(entry.getId(), extractObservedEntities(entry));
+        }
+
+        List<ObservedEntity> seedEntities = observationsByHistoryId.getOrDefault(seed.getId(), List.of());
+        Set<String> visited = new LinkedHashSet<>();
+        visited.add(seed.getId());
+
+        Set<String> currentFrontierValues = new LinkedHashSet<>();
+        for (ObservedEntity entity : seedEntities)
+        {
+            currentFrontierValues.add(entity.value());
+        }
+
+        List<Map<String, Object>> chainNodes = new ArrayList<>();
+        for (int depth = 1; depth <= maxDepth && !currentFrontierValues.isEmpty() && chainNodes.size() < maxNodes; depth++)
+        {
+            Set<String> nextFrontierValues = new LinkedHashSet<>();
+            for (HistoryEntry candidate : history)
+            {
+                if (visited.contains(candidate.getId()) || chainNodes.size() >= maxNodes)
+                {
+                    continue;
+                }
+
+                List<ObservedEntity> observed = observationsByHistoryId.getOrDefault(candidate.getId(), List.of());
+                List<Map<String, Object>> shared = sharedEntities(currentFrontierValues, observed);
+                if (shared.isEmpty())
+                {
+                    continue;
+                }
+
+                visited.add(candidate.getId());
+                chainNodes.add(chainNode(seed, candidate, depth, shared));
+                for (ObservedEntity entity : observed)
+                {
+                    nextFrontierValues.add(entity.value());
+                }
+            }
+            currentFrontierValues = nextFrontierValues;
+        }
+
+        chainNodes.sort(Comparator.comparing(item -> String.valueOf(item.get("timestamp"))));
+        List<String> replayOrder = new ArrayList<>();
+        replayOrder.add(seed.getId());
+        for (Map<String, Object> node : chainNodes)
+        {
+            replayOrder.add(String.valueOf(node.get("id")));
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("seed", projectHistoryEntry(seed, false));
+        payload.put("seedEntities", projectObservedEntities(seedEntities));
+        payload.put("chain", chainNodes);
+        payload.put("replayOrder", replayOrder);
+        payload.put("depthUsed", maxDepth);
+        payload.put("nodeCount", chainNodes.size());
+        return payload;
     }
 
     private Map<String, Object> endpointDiff(Map<String, EndpointAggregate> endpointMap, String left, String right)
@@ -1071,6 +1406,11 @@ public class McpHttpServer
         payload.put("statusCodes", aggregate.getStatusCodes());
         payload.put("params", projectParams(aggregate));
         payload.put("responseShape", projectResponseShape(aggregate));
+        payload.put("relatedHistoryIds", projectRelatedHistoryIds(aggregate));
+        payload.put("relatedHistoryRefs", projectRelatedHistoryRefs(aggregate));
+        payload.put("concreteUrlExamples", projectConcreteUrlExamples(aggregate));
+        payload.put("pathParameterExamples", projectPathParameterExamples(aggregate));
+        payload.put("entitySightings", projectEntitySightings(aggregate));
         if (includeSamples)
         {
             payload.put("sampleRequests", projectHistoryEntries(aggregate.getSampleRequests(), includeRaw));
@@ -1108,6 +1448,1004 @@ public class McpHttpServer
         payload.put("keyPaths", new ArrayList<>(aggregate.getResponseShape().getKeyPaths()));
         payload.put("piiFlags", new ArrayList<>(aggregate.getResponseShape().getPiiFlags()));
         return payload;
+    }
+
+    private List<String> projectRelatedHistoryIds(EndpointAggregate aggregate)
+    {
+        List<String> ids = new ArrayList<>();
+        for (HistoryEntry entry : aggregate.getSampleRequests())
+        {
+            if (entry == null || entry.getId() == null || entry.getId().isBlank())
+            {
+                continue;
+            }
+            if (!ids.contains(entry.getId()))
+            {
+                ids.add(entry.getId());
+            }
+        }
+        return ids;
+    }
+
+    private List<Map<String, Object>> projectRelatedHistoryRefs(EndpointAggregate aggregate)
+    {
+        List<Map<String, Object>> refs = new ArrayList<>();
+        for (HistoryEntry entry : aggregate.getSampleRequests())
+        {
+            if (entry == null)
+            {
+                continue;
+            }
+            Map<String, Object> ref = new LinkedHashMap<>();
+            ref.put("id", entry.getId());
+            ref.put("timestamp", entry.getTimestamp());
+            ref.put("method", entry.getMethod());
+            ref.put("url", entry.getUrl());
+            ref.put("host", entry.getHost());
+            ref.put("statusCode", entry.getStatusCode());
+            refs.add(ref);
+        }
+        return refs;
+    }
+
+    private List<String> projectConcreteUrlExamples(EndpointAggregate aggregate)
+    {
+        Set<String> urls = new LinkedHashSet<>();
+        for (HistoryEntry entry : aggregate.getSampleRequests())
+        {
+            if (entry == null || entry.getUrl() == null || entry.getUrl().isBlank())
+            {
+                continue;
+            }
+            urls.add(entry.getUrl());
+        }
+        return new ArrayList<>(urls);
+    }
+
+    private Map<String, List<String>> projectPathParameterExamples(EndpointAggregate aggregate)
+    {
+        List<PathParameterBinding> bindings = pathParameterBindings(aggregate.getFingerprint().getNormalizedPath());
+        Map<String, LinkedHashSet<String>> collected = new LinkedHashMap<>();
+        for (PathParameterBinding binding : bindings)
+        {
+            collected.put(binding.name(), new LinkedHashSet<String>());
+        }
+
+        if (collected.isEmpty())
+        {
+            return Collections.emptyMap();
+        }
+
+        for (HistoryEntry entry : aggregate.getSampleRequests())
+        {
+            String concretePath = extractPathFromHistoryEntry(entry);
+            if (concretePath == null || concretePath.isBlank())
+            {
+                continue;
+            }
+            String[] concreteSegments = splitPathSegments(concretePath);
+            for (PathParameterBinding binding : bindings)
+            {
+                if (binding.segmentIndex() >= concreteSegments.length)
+                {
+                    continue;
+                }
+
+                LinkedHashSet<String> examples = collected.get(binding.name());
+                if (examples != null && examples.size() < 5)
+                {
+                    examples.add(concreteSegments[binding.segmentIndex()]);
+                }
+            }
+        }
+
+        Map<String, List<String>> payload = new LinkedHashMap<>();
+        collected.forEach((key, value) -> payload.put(key, new ArrayList<>(value)));
+        return payload;
+    }
+
+    private List<Map<String, Object>> projectEntitySightings(EndpointAggregate aggregate)
+    {
+        List<Map<String, Object>> payload = new ArrayList<>();
+        collectEntitySightingAccumulators(aggregate).stream()
+            .sorted(Comparator.comparing(EntitySightingAccumulator::name).thenComparing(EntitySightingAccumulator::value))
+            .forEach(item -> payload.add(item.toMap()));
+        return payload;
+    }
+
+    private List<EntitySightingAccumulator> collectEntitySightingAccumulators(EndpointAggregate aggregate)
+    {
+        Map<String, EntitySightingAccumulator> sightings = new LinkedHashMap<>();
+        List<PathParameterBinding> pathBindings = pathParameterBindings(aggregate.getFingerprint().getNormalizedPath());
+
+        for (HistoryEntry entry : aggregate.getSampleRequests())
+        {
+            if (entry == null)
+            {
+                continue;
+            }
+
+            addPathSightings(sightings, pathBindings, entry);
+            addRequestParameterSightings(sightings, entry);
+        }
+        return new ArrayList<>(sightings.values());
+    }
+
+    private String[] splitPathSegments(String path)
+    {
+        if (path == null || path.isBlank())
+        {
+            return new String[0];
+        }
+        return Arrays.stream(path.split("/"))
+            .filter(segment -> segment != null && !segment.isBlank())
+            .toArray(String[]::new);
+    }
+
+    private boolean isPlaceholderSegment(String segment)
+    {
+        return segment != null && segment.startsWith("{") && segment.endsWith("}");
+    }
+
+    private List<PathParameterBinding> pathParameterBindings(String normalizedPath)
+    {
+        String[] normalizedSegments = splitPathSegments(normalizedPath);
+        List<PathParameterBinding> bindings = new ArrayList<>();
+        Set<String> usedNames = new LinkedHashSet<>();
+        int ordinal = 1;
+        for (int index = 0; index < normalizedSegments.length; index++)
+        {
+            String normalizedSegment = normalizedSegments[index];
+            if (!isPlaceholderSegment(normalizedSegment))
+            {
+                continue;
+            }
+
+            String placeholder = normalizedSegment.substring(1, normalizedSegment.length() - 1);
+            String suggestedName = inferPathParameterName(normalizedSegments, index, placeholder, ordinal);
+            String uniqueName = dedupeName(usedNames, suggestedName);
+            usedNames.add(uniqueName);
+            bindings.add(new PathParameterBinding(index, placeholder, uniqueName));
+            ordinal++;
+        }
+        return bindings;
+    }
+
+    private String inferPathParameterName(String[] normalizedSegments, int placeholderIndex, String placeholder, int ordinal)
+    {
+        String anchor = nearestStaticSegment(normalizedSegments, placeholderIndex);
+        String suffix = switch (placeholder.toLowerCase(Locale.ROOT))
+        {
+            case "token" -> "Token";
+            case "ts" -> "Timestamp";
+            default -> "Id";
+        };
+
+        if (anchor == null || anchor.isBlank())
+        {
+            return fallbackPathParameterName(placeholder, ordinal);
+        }
+
+        String base = toCamelCase(singularize(anchor));
+        if (base.isBlank())
+        {
+            return fallbackPathParameterName(placeholder, ordinal);
+        }
+        return base + suffix;
+    }
+
+    private String nearestStaticSegment(String[] normalizedSegments, int placeholderIndex)
+    {
+        for (int index = placeholderIndex - 1; index >= 0; index--)
+        {
+            if (!isPlaceholderSegment(normalizedSegments[index]))
+            {
+                return normalizedSegments[index];
+            }
+        }
+        for (int index = placeholderIndex + 1; index < normalizedSegments.length; index++)
+        {
+            if (!isPlaceholderSegment(normalizedSegments[index]))
+            {
+                return normalizedSegments[index];
+            }
+        }
+        return null;
+    }
+
+    private String fallbackPathParameterName(String placeholder, int ordinal)
+    {
+        String base = switch (placeholder.toLowerCase(Locale.ROOT))
+        {
+            case "token" -> "token";
+            case "ts" -> "timestamp";
+            case "uuid" -> "uuid";
+            case "objectid" -> "objectId";
+            default -> "id";
+        };
+        return ordinal == 1 ? base : base + ordinal;
+    }
+
+    private String singularize(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return "";
+        }
+        String normalized = value.trim();
+        if (normalized.endsWith("ies") && normalized.length() > 3)
+        {
+            return normalized.substring(0, normalized.length() - 3) + "y";
+        }
+        if (normalized.endsWith("ses") && normalized.length() > 3)
+        {
+            return normalized.substring(0, normalized.length() - 2);
+        }
+        if (normalized.endsWith("s") && normalized.length() > 1)
+        {
+            return normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
+    }
+
+    private String toCamelCase(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return "";
+        }
+
+        String[] parts = value.split("[^A-Za-z0-9]+");
+        StringBuilder builder = new StringBuilder();
+        for (int index = 0; index < parts.length; index++)
+        {
+            String part = parts[index];
+            if (part == null || part.isBlank())
+            {
+                continue;
+            }
+            String lower = part.toLowerCase(Locale.ROOT);
+            if (builder.isEmpty())
+            {
+                builder.append(lower);
+            }
+            else
+            {
+                builder.append(Character.toUpperCase(lower.charAt(0)));
+                if (lower.length() > 1)
+                {
+                    builder.append(lower.substring(1));
+                }
+            }
+        }
+        return builder.toString();
+    }
+
+    private String dedupeName(Set<String> usedNames, String suggestedName)
+    {
+        if (!usedNames.contains(suggestedName))
+        {
+            return suggestedName;
+        }
+        int suffix = 2;
+        while (usedNames.contains(suggestedName + suffix))
+        {
+            suffix++;
+        }
+        return suggestedName + suffix;
+    }
+
+    private String extractPathFromHistoryEntry(HistoryEntry entry)
+    {
+        if (entry == null)
+        {
+            return null;
+        }
+
+        String requestRaw = entry.getRequestRaw();
+        if (requestRaw != null && !requestRaw.isBlank())
+        {
+            String[] lines = requestRaw.split("\\r?\\n", 2);
+            if (lines.length > 0)
+            {
+                String[] parts = lines[0].split(" ");
+                if (parts.length >= 2)
+                {
+                    return stripQueryAndFragment(parts[1]);
+                }
+            }
+        }
+
+        String url = entry.getUrl();
+        if (url == null || url.isBlank())
+        {
+            return null;
+        }
+
+        try
+        {
+            return stripQueryAndFragment(URI.create(url).getPath());
+        }
+        catch (RuntimeException ignored)
+        {
+            int schemeSeparator = url.indexOf("://");
+            int start = schemeSeparator >= 0 ? url.indexOf('/', schemeSeparator + 3) : url.indexOf('/');
+            if (start < 0)
+            {
+                return "/";
+            }
+            return stripQueryAndFragment(url.substring(start));
+        }
+    }
+
+    private String stripQueryAndFragment(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return "/";
+        }
+
+        int end = value.length();
+        int queryIndex = value.indexOf('?');
+        int fragmentIndex = value.indexOf('#');
+        if (queryIndex >= 0)
+        {
+            end = Math.min(end, queryIndex);
+        }
+        if (fragmentIndex >= 0)
+        {
+            end = Math.min(end, fragmentIndex);
+        }
+        String path = value.substring(0, end);
+        return path.isBlank() ? "/" : path;
+    }
+
+    private void addPathSightings(Map<String, EntitySightingAccumulator> sightings, List<PathParameterBinding> bindings, HistoryEntry entry)
+    {
+        if (bindings.isEmpty())
+        {
+            return;
+        }
+
+        String concretePath = extractPathFromHistoryEntry(entry);
+        if (concretePath == null || concretePath.isBlank())
+        {
+            return;
+        }
+
+        String[] concreteSegments = splitPathSegments(concretePath);
+        for (PathParameterBinding binding : bindings)
+        {
+            if (binding.segmentIndex() >= concreteSegments.length)
+            {
+                continue;
+            }
+            String value = concreteSegments[binding.segmentIndex()];
+            if (!isMeaningfulSightingValue(value, false))
+            {
+                continue;
+            }
+            recordEntitySighting(
+                sightings,
+                binding.name(),
+                value,
+                "path",
+                binding.placeholder(),
+                entry
+            );
+        }
+    }
+
+    private void addRequestParameterSightings(Map<String, EntitySightingAccumulator> sightings, HistoryEntry entry)
+    {
+        HttpRequest request;
+        try
+        {
+            request = requestFromEntry(entry);
+        }
+        catch (RuntimeException ignored)
+        {
+            return;
+        }
+
+        if (request == null)
+        {
+            return;
+        }
+
+        for (ParsedHttpParameter parameter : request.parameters())
+        {
+            String name = parameter.name();
+            String value = parameter.value();
+            boolean sensitive = isSensitiveName(name);
+            if (!isMeaningfulSightingValue(value, sensitive))
+            {
+                continue;
+            }
+
+            String semanticName = parameterSemanticName(name);
+            String location = parameter.type() == null ? "parameter" : parameter.type().toString().toLowerCase(Locale.ROOT);
+            String valueType = inferSightingValueType(value);
+            recordEntitySighting(sightings, semanticName, value, location, valueType, entry);
+        }
+    }
+
+    private void recordEntitySighting(
+        Map<String, EntitySightingAccumulator> sightings,
+        String name,
+        String value,
+        String location,
+        String valueType,
+        HistoryEntry entry
+    )
+    {
+        String key = name + "|" + value;
+        EntitySightingAccumulator accumulator = sightings.computeIfAbsent(
+            key,
+            ignored -> new EntitySightingAccumulator(name, value, valueType)
+        );
+        accumulator.add(location, entry);
+    }
+
+    private boolean isMeaningfulSightingValue(String value, boolean sensitive)
+    {
+        if (value == null || value.isBlank())
+        {
+            return false;
+        }
+        if (sensitive)
+        {
+            return false;
+        }
+        if (value.length() > 128)
+        {
+            return false;
+        }
+        if (value.contains("\r") || value.contains("\n"))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isSensitiveName(String name)
+    {
+        if (name == null)
+        {
+            return false;
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.contains("token")
+            || lower.contains("cookie")
+            || lower.contains("session")
+            || lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("authorization")
+            || lower.contains("key");
+    }
+
+    private String parameterSemanticName(String rawName)
+    {
+        if (rawName == null || rawName.isBlank())
+        {
+            return "value";
+        }
+        String sanitized = sanitizeSemanticSource(rawName);
+        if (sanitized.isBlank())
+        {
+            return "value";
+        }
+        String camel = toCamelCase(sanitized);
+        if (camel.isBlank())
+        {
+            return "value";
+        }
+        return camel;
+    }
+
+    private String sanitizeSemanticSource(String rawName)
+    {
+        String trimmed = rawName == null ? "" : rawName.trim();
+        if (trimmed.isBlank())
+        {
+            return "";
+        }
+
+        StringBuilder cleaned = new StringBuilder();
+        int readableCount = 0;
+        for (int index = 0; index < trimmed.length(); index++)
+        {
+            char current = trimmed.charAt(index);
+            if (Character.isISOControl(current))
+            {
+                continue;
+            }
+            if (isReadableSemanticChar(current))
+            {
+                cleaned.append(current);
+                readableCount++;
+            }
+            else
+            {
+                cleaned.append(' ');
+            }
+        }
+
+        if (readableCount < Math.max(2, trimmed.length() / 3))
+        {
+            return "";
+        }
+        return cleaned.toString().trim();
+    }
+
+    private boolean isReadableSemanticChar(char value)
+    {
+        return Character.isLetterOrDigit(value)
+            || value == '_'
+            || value == '-'
+            || value == '.'
+            || value == '$'
+            || value == '['
+            || value == ']';
+    }
+
+    private String inferSightingValueType(String value)
+    {
+        if (value == null || value.isBlank())
+        {
+            return "string";
+        }
+        if (value.matches("^-?\\d+$"))
+        {
+            return "int";
+        }
+        if (value.matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))
+        {
+            return "uuid";
+        }
+        if (value.matches("^[0-9a-fA-F]{24}$"))
+        {
+            return "objectId";
+        }
+        return "string";
+    }
+
+    private List<ObservedEntity> extractObservedEntities(HistoryEntry entry)
+    {
+        if (entry == null)
+        {
+            return List.of();
+        }
+
+        Map<String, ObservedEntity> observed = new LinkedHashMap<>();
+        addGenericPathObservedEntities(observed, entry);
+        addGenericParameterObservedEntities(observed, entry);
+        return new ArrayList<>(observed.values());
+    }
+
+    private void addGenericPathObservedEntities(Map<String, ObservedEntity> observed, HistoryEntry entry)
+    {
+        String path = extractPathFromHistoryEntry(entry);
+        String[] segments = splitPathSegments(path);
+        for (int index = 0; index < segments.length; index++)
+        {
+            String value = segments[index];
+            String valueType = inferSightingValueType(value);
+            if ("string".equals(valueType) && value.length() < 6)
+            {
+                continue;
+            }
+            if (!isMeaningfulSightingValue(value, false))
+            {
+                continue;
+            }
+            String name = inferPathParameterName(segments, index, valueType, index + 1);
+            observed.putIfAbsent(name + "|" + value + "|path", new ObservedEntity(name, value, valueType, "path"));
+        }
+    }
+
+    private void addGenericParameterObservedEntities(Map<String, ObservedEntity> observed, HistoryEntry entry)
+    {
+        HttpRequest request;
+        try
+        {
+            request = requestFromEntry(entry);
+        }
+        catch (RuntimeException ignored)
+        {
+            return;
+        }
+        if (request == null)
+        {
+            return;
+        }
+
+        for (ParsedHttpParameter parameter : request.parameters())
+        {
+            String name = parameter.name();
+            String value = parameter.value();
+            boolean sensitive = isSensitiveName(name);
+            if (!isMeaningfulSightingValue(value, sensitive))
+            {
+                continue;
+            }
+            String semanticName = parameterSemanticName(name);
+            String location = parameter.type() == null ? "parameter" : parameter.type().toString().toLowerCase(Locale.ROOT);
+            String valueType = inferSightingValueType(value);
+            observed.putIfAbsent(
+                semanticName + "|" + value + "|" + location,
+                new ObservedEntity(semanticName, value, valueType, location)
+            );
+        }
+    }
+
+    private List<Map<String, Object>> sharedEntities(Set<String> frontierValues, List<ObservedEntity> observed)
+    {
+        List<Map<String, Object>> shared = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (ObservedEntity entity : observed)
+        {
+            if (!frontierValues.contains(entity.value()))
+            {
+                continue;
+            }
+            String dedupe = entity.name() + "|" + entity.value() + "|" + entity.location();
+            if (!seen.add(dedupe))
+            {
+                continue;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", entity.name());
+            row.put("value", entity.value());
+            row.put("valueType", entity.valueType());
+            row.put("location", entity.location());
+            shared.add(row);
+        }
+        return shared;
+    }
+
+    private List<Map<String, Object>> projectObservedEntities(List<ObservedEntity> observedEntities)
+    {
+        List<Map<String, Object>> payload = new ArrayList<>();
+        for (ObservedEntity entity : observedEntities)
+        {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", entity.name());
+            row.put("value", entity.value());
+            row.put("valueType", entity.valueType());
+            row.put("location", entity.location());
+            payload.add(row);
+        }
+        return payload;
+    }
+
+    private Map<String, Object> chainNode(HistoryEntry seed, HistoryEntry candidate, int depth, List<Map<String, Object>> shared)
+    {
+        Map<String, Object> node = projectHistoryEntry(candidate, false);
+        node.put("depth", depth);
+        node.put("sharedEntities", shared);
+        node.put("sameHost", Objects.equals(seed.getHost(), candidate.getHost()));
+        if (seed.getTimestamp() != null && candidate.getTimestamp() != null)
+        {
+            node.put("deltaMsFromSeed", candidate.getTimestamp().toEpochMilli() - seed.getTimestamp().toEpochMilli());
+        }
+        return node;
+    }
+
+    private String normalizeFilter(String value)
+    {
+        return value == null || value.isBlank() ? null : value.toLowerCase(Locale.ROOT);
+    }
+
+    private boolean matchesOobParameterSelection(ParsedHttpParameter parameter, List<String> requestedNames, List<String> requestedTypes)
+    {
+        if (parameter == null)
+        {
+            return false;
+        }
+        if (isSensitiveName(parameter.name()))
+        {
+            return false;
+        }
+
+        if (!requestedNames.isEmpty() && requestedNames.stream().noneMatch(item -> item.equalsIgnoreCase(parameter.name())))
+        {
+            return false;
+        }
+
+        String type = parameter.type() == null ? "" : parameter.type().toString();
+        if (!requestedTypes.isEmpty() && requestedTypes.stream().noneMatch(item -> item.equalsIgnoreCase(type)))
+        {
+            return false;
+        }
+
+        if (requestedNames.isEmpty() && requestedTypes.isEmpty())
+        {
+            return switch (type.toUpperCase(Locale.ROOT))
+            {
+                case "URL", "BODY", "JSON", "XML", "XML_ATTRIBUTE", "MULTIPART_ATTRIBUTE" -> true;
+                default -> false;
+            };
+        }
+        return true;
+    }
+
+    private String mutateParameterValue(String originalValue, String payload, String injectionMode)
+    {
+        String base = originalValue == null ? "" : originalValue;
+        if ("replace".equalsIgnoreCase(injectionMode))
+        {
+            return payload;
+        }
+        if (base.isBlank())
+        {
+            return payload;
+        }
+        return base + payload;
+    }
+
+    private String buildOobDispatchLabel(String baseLabel, ParsedHttpParameter parameter, int dispatchIndex)
+    {
+        String parameterName = parameter == null || parameter.name() == null || parameter.name().isBlank()
+            ? "param" + dispatchIndex
+            : parameter.name();
+        return baseLabel + "-" + parameterName + "-" + dispatchIndex;
+    }
+
+    private String buildOobDispatchCustomData(String customData, HistoryEntry entry, ParsedHttpParameter parameter, String dispatchId)
+    {
+        String base = customData == null ? "" : customData.trim();
+        StringBuilder value = new StringBuilder();
+        if (!base.isBlank())
+        {
+            value.append(base).append("|");
+        }
+        value.append("dispatch=").append(dispatchId);
+        value.append("|request=").append(entry.getId());
+        value.append("|param=").append(parameter.name());
+        value.append("|type=").append(parameter.type());
+        return value.toString();
+    }
+
+    private List<Map<String, Object>> describeOobScanSessions(OobScanRun run)
+    {
+        List<Map<String, Object>> sessions = new ArrayList<>();
+        for (OobDispatchRecord record : run.dispatches())
+        {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("dispatchId", record.dispatchId());
+            row.put("sessionId", record.sessionId());
+            row.put("payload", record.payload());
+            row.put("parameterName", record.parameterName());
+            row.put("parameterType", record.parameterType());
+            row.put("url", record.url());
+            sessions.add(row);
+        }
+        return sessions;
+    }
+
+    private int intValue(Object value)
+    {
+        if (value instanceof Number number)
+        {
+            return number.intValue();
+        }
+        if (value == null)
+        {
+            return 0;
+        }
+        try
+        {
+            return Integer.parseInt(String.valueOf(value));
+        }
+        catch (NumberFormatException ignored)
+        {
+            return 0;
+        }
+    }
+
+    private String truncateForReport(String value, int maxLength)
+    {
+        if (value == null || value.length() <= maxLength)
+        {
+            return value;
+        }
+        return value.substring(0, Math.max(0, maxLength - 3)) + "...";
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> stringListArg(Map<String, Object> arguments, String key)
+    {
+        Object value = arguments.get(key);
+        if (!(value instanceof List<?> items))
+        {
+            return List.of();
+        }
+        List<String> result = new ArrayList<>();
+        for (Object item : items)
+        {
+            if (item != null)
+            {
+                result.add(String.valueOf(item));
+            }
+        }
+        return result;
+    }
+
+    private String defaultIfBlank(String value, String fallback)
+    {
+        return value == null || value.isBlank() ? fallback : value;
+    }
+
+    private record OobDispatchRecord(
+        String dispatchId,
+        String sessionId,
+        String payload,
+        String parameterName,
+        String parameterType,
+        String url
+    )
+    {
+    }
+
+    private record OobScanRun(
+        String oobScanId,
+        String requestId,
+        String seedUrl,
+        java.time.Instant createdAt,
+        String injectionMode,
+        List<OobDispatchRecord> dispatches
+    )
+    {
+    }
+
+    private record PathParameterBinding(int segmentIndex, String placeholder, String name)
+    {
+    }
+
+    private record ObservedEntity(String name, String value, String valueType, String location)
+    {
+    }
+
+    private static final class EntitySightingAccumulator
+    {
+        private final String name;
+        private final String value;
+        private final String valueType;
+        private final Set<String> locations = new LinkedHashSet<>();
+        private final Set<String> historyIds = new LinkedHashSet<>();
+        private final Set<String> urls = new LinkedHashSet<>();
+
+        private EntitySightingAccumulator(String name, String value, String valueType)
+        {
+            this.name = name;
+            this.value = value;
+            this.valueType = valueType;
+        }
+
+        private String name()
+        {
+            return name;
+        }
+
+        private String value()
+        {
+            return value;
+        }
+
+        private String valueType()
+        {
+            return valueType;
+        }
+
+        private Set<String> locations()
+        {
+            return locations;
+        }
+
+        private Set<String> historyIds()
+        {
+            return historyIds;
+        }
+
+        private Set<String> urls()
+        {
+            return urls;
+        }
+
+        private void add(String location, HistoryEntry entry)
+        {
+            if (location != null && !location.isBlank())
+            {
+                locations.add(location);
+            }
+            if (entry != null)
+            {
+                if (entry.getId() != null && !entry.getId().isBlank())
+                {
+                    historyIds.add(entry.getId());
+                }
+                if (entry.getUrl() != null && !entry.getUrl().isBlank() && urls.size() < 5)
+                {
+                    urls.add(entry.getUrl());
+                }
+            }
+        }
+
+        private Map<String, Object> toMap()
+        {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("name", name);
+            payload.put("value", value);
+            payload.put("valueType", valueType);
+            payload.put("locations", new ArrayList<>(locations));
+            payload.put("historyIds", new ArrayList<>(historyIds));
+            payload.put("urls", new ArrayList<>(urls));
+            payload.put("observedCount", historyIds.size());
+            return payload;
+        }
+    }
+
+    private static final class GlobalEntityAccumulator
+    {
+        private final String name;
+        private final String value;
+        private final String valueType;
+        private final Set<String> locations = new LinkedHashSet<>();
+        private final Set<String> historyIds = new LinkedHashSet<>();
+        private final Set<String> urls = new LinkedHashSet<>();
+        private final Set<String> fingerprintIds = new LinkedHashSet<>();
+        private final Set<String> normalizedPaths = new LinkedHashSet<>();
+        private final Set<String> methods = new LinkedHashSet<>();
+
+        private GlobalEntityAccumulator(String name, String value, String valueType)
+        {
+            this.name = name;
+            this.value = value;
+            this.valueType = valueType;
+        }
+
+        private String name()
+        {
+            return name;
+        }
+
+        private int endpointCount()
+        {
+            return fingerprintIds.size();
+        }
+
+        private Integer historyCount()
+        {
+            return historyIds.size();
+        }
+
+        private void add(EndpointAggregate aggregate, EntitySightingAccumulator sighting)
+        {
+            locations.addAll(sighting.locations());
+            historyIds.addAll(sighting.historyIds());
+            urls.addAll(sighting.urls());
+            fingerprintIds.add(aggregate.getFingerprint().toId());
+            normalizedPaths.add(aggregate.getFingerprint().getNormalizedPath());
+            methods.add(aggregate.getFingerprint().getMethod());
+        }
+
+        private Map<String, Object> toMap()
+        {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("name", name);
+            payload.put("value", value);
+            payload.put("valueType", valueType);
+            payload.put("locations", new ArrayList<>(locations));
+            payload.put("historyIds", new ArrayList<>(historyIds));
+            payload.put("urls", new ArrayList<>(urls));
+            payload.put("fingerprintIds", new ArrayList<>(fingerprintIds));
+            payload.put("normalizedPaths", new ArrayList<>(normalizedPaths));
+            payload.put("methods", new ArrayList<>(methods));
+            payload.put("endpointCount", fingerprintIds.size());
+            payload.put("historyCount", historyIds.size());
+            return payload;
+        }
     }
 
     private int byteLength(String value)
@@ -1459,6 +2797,10 @@ public class McpHttpServer
             tool("endpoints.diff", "Compare two endpoint aggregates", true, false, endpointDiffSchema()),
             tool("params.list", "List observed parameters across endpoint aggregates", true, false, paginationOnlySchema()),
             tool("auth.map", "Summarize authentication context per endpoint", true, false, paginationOnlySchema()),
+            tool("collaborator.generate_payload", "Create a Burp Collaborator session and generate an OOB payload", false, true, collaboratorGenerateSchema()),
+            tool("collaborator.sessions", "List in-memory Burp Collaborator sessions created by this bridge", true, false, paginationOnlySchema()),
+            tool("collaborator.poll", "Poll Burp Collaborator interactions for one session or one OOB scan run", true, false, collaboratorPollSchema()),
+            tool("entity.map", "Build a cross-endpoint entity/value index from representative traffic", true, false, entityMapSchema()),
             tool("request.replay", "Replay a captured request through Burp HTTP stack", false, true, requestReplaySchema()),
             tool("request.send", "Send a raw or mutated request through Burp HTTP stack", false, true, requestSendSchema()),
             tool("request.mutate", "Mutate an existing request without sending it", false, false, requestMutateSchema()),
@@ -1466,13 +2808,16 @@ public class McpHttpServer
             tool("repeater.from_history", "Send a captured request to Burp Repeater", false, true, repeaterFromHistorySchema()),
             tool("scan.passive_analyze", "Run lightweight passive checks against one captured exchange", true, false, idSchema("requestId", "History request id")),
             tool("scan.active_start", "Start a Burp active audit for one request", false, true, scanActiveStartSchema()),
+            tool("scan.oob_start", "Generate per-dispatch Collaborator payloads, inject them into parameters, and dispatch OOB probes", false, true, scanOobStartSchema()),
             tool("scan.batch_start", "Start a batch Burp active audit", false, true, scanBatchStartSchema()),
             tool("scan.status", "Get Burp scan status", true, false, idSchema("taskId", "Scan task id")),
+            tool("scan.oob_status", "Poll Burp Collaborator interactions for an OOB scan session or individual session", true, false, collaboratorPollSchema()),
             tool("scan.stop", "Stop a Burp scan", false, true, scanStopSchema()),
             tool("export.openapi_candidate", "Generate an OpenAPI candidate from aggregated endpoints", true, false, emptySchema()),
             tool("export.collection", "Generate a Postman-like collection from aggregated endpoints", true, false, emptySchema()),
             tool("report.summary", "Generate a high-level traffic and endpoint summary", true, false, emptySchema()),
             tool("workflow.capture_login_context", "Capture likely login/session-bearing requests", false, false, workflowCaptureSchema()),
+            tool("workflow.request_chain", "Infer a lightweight request chain around one captured request", true, false, requestChainSchema()),
             tool("workflow.regression_pack", "Bundle selected requests into a replay pack", false, false, regressionPackSchema())
         );
     }
@@ -1578,6 +2923,42 @@ public class McpHttpServer
         );
     }
 
+    private Map<String, Object> entityMapSchema()
+    {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("nameLike", stringSchema("Optional semantic name substring filter, e.g. userId or gid"));
+        properties.put("valueLike", stringSchema("Optional entity value substring filter"));
+        properties.put("location", stringSchema("Optional location filter, e.g. path, url, body, cookie"));
+        properties.put("offset", integerSchema("Pagination offset, default 0"));
+        properties.put("limit", integerSchema("Pagination limit, default 100, max 1000"));
+        properties.put("accessLevel", accessLevelSchema());
+        return objectSchema(properties, Collections.emptyList());
+    }
+
+    private Map<String, Object> collaboratorGenerateSchema()
+    {
+        return objectSchema(
+            Map.of(
+                "label", stringSchema("Optional human-readable label for the Collaborator session"),
+                "customData", stringSchema("Optional custom data to embed into the payload"),
+                "withoutServerLocation", booleanSchema("Generate payload without explicit server location metadata"),
+                "accessLevel", accessLevelSchema(),
+                "confirm", booleanSchema("Set true unless Burp panel disables confirm")
+            ),
+            Collections.emptyList()
+        );
+    }
+
+    private Map<String, Object> collaboratorPollSchema()
+    {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("sessionId", stringSchema("Collaborator session id previously returned by collaborator.generate_payload"));
+        properties.put("oobScanId", stringSchema("Optional OOB scan id previously returned by scan.oob_start"));
+        properties.put("payload", stringSchema("Optional specific Collaborator payload string to filter interactions"));
+        properties.put("accessLevel", accessLevelSchema());
+        return objectSchema(properties, Collections.emptyList());
+    }
+
     private Map<String, Object> requestReplaySchema()
     {
         return objectSchema(
@@ -1592,17 +2973,15 @@ public class McpHttpServer
 
     private Map<String, Object> requestSendSchema()
     {
-        return objectSchema(
-            Map.of(
-                "rawRequest", stringSchema("Full raw HTTP request"),
-                "targetUrl", stringSchema("Optional absolute target URL used to derive HttpService for raw requests"),
-                "secure", booleanSchema("Optional override for whether the raw request target should use TLS"),
-                "mutations", mutationsArraySchema(),
-                "accessLevel", accessLevelSchema(),
-                "confirm", booleanSchema("Set true unless Burp panel disables confirm")
-            ),
-            List.of("rawRequest")
-        );
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("rawRequest", stringSchema("Full raw HTTP request"));
+        properties.put("requestId", stringSchema("Optional history request id; when present, request.send will reuse that request as the base"));
+        properties.put("targetUrl", stringSchema("Optional absolute target URL used to derive HttpService for raw requests"));
+        properties.put("secure", booleanSchema("Optional override for whether the raw request target should use TLS"));
+        properties.put("mutations", mutationsArraySchema());
+        properties.put("accessLevel", accessLevelSchema());
+        properties.put("confirm", booleanSchema("Set true unless Burp panel disables confirm"));
+        return objectSchema(properties, Collections.emptyList());
     }
 
     private Map<String, Object> requestMutateSchema()
@@ -1672,6 +3051,33 @@ public class McpHttpServer
         );
     }
 
+    private Map<String, Object> scanOobStartSchema()
+    {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("requestId", stringSchema("History request id"));
+        properties.put("label", stringSchema("Optional Collaborator session label"));
+        properties.put("customData", stringSchema("Optional custom data to embed into Collaborator payloads"));
+        properties.put("withoutServerLocation", booleanSchema("Generate payload without explicit server location metadata"));
+        properties.put("injectionMode", Map.of(
+            "type", "string",
+            "description", "How to inject the Collaborator payload into matched parameters",
+            "enum", List.of("append", "replace")
+        ));
+        properties.put("parameterNames", Map.of(
+            "type", "array",
+            "description", "Optional parameter name allowlist",
+            "items", Map.of("type", "string")
+        ));
+        properties.put("parameterTypes", Map.of(
+            "type", "array",
+            "description", "Optional parameter type allowlist, e.g. URL, BODY, JSON, COOKIE",
+            "items", Map.of("type", "string")
+        ));
+        properties.put("accessLevel", accessLevelSchema());
+        properties.put("confirm", booleanSchema("Set true unless Burp panel disables confirm"));
+        return objectSchema(properties, List.of("requestId"));
+    }
+
     private Map<String, Object> scanStopSchema()
     {
         return objectSchema(
@@ -1692,6 +3098,19 @@ public class McpHttpServer
                 "confirm", booleanSchema("Optional explicit confirmation flag")
             ),
             Collections.emptyList()
+        );
+    }
+
+    private Map<String, Object> requestChainSchema()
+    {
+        return objectSchema(
+            Map.of(
+                "requestId", stringSchema("Seed history request id"),
+                "maxDepth", integerSchema("Maximum expansion depth, default 2"),
+                "maxNodes", integerSchema("Maximum number of related requests, default 20"),
+                "accessLevel", accessLevelSchema()
+            ),
+            List.of("requestId")
         );
     }
 
@@ -1954,7 +3373,8 @@ public class McpHttpServer
             }
             if (!sessionId.equals(requestSessionId))
             {
-                throw new JsonRpcException(-32001, "Missing or invalid Mcp-Session-Id");
+                appendRequestLog("staleSessionId", requestSessionId);
+                return;
             }
         }
     }

@@ -25,6 +25,7 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
 - [Claude Code 配置示例](#claude-code-配置示例)
 - [Burp 面板说明](#burp-面板说明)
 - [SQLite 接口索引](#sqlite-接口索引)
+- [接口聚合与实体关联](#接口聚合与实体关联)
 - [Token 持久化](#token-持久化)
 - [调试与日志](#调试与日志)
 - [当前已知限制](#当前已知限制)
@@ -53,10 +54,18 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
   - 参数结构提取
   - 响应结构摘要
   - 鉴权上下文识别
+  - endpoint 到原始 history 的显式关联
+  - 语义化路径参数示例与实体值观测
+  - 跨 endpoint 的实体值索引
+  - 轻量请求链 / 会话流分析
+  - Burp Collaborator OOB payload 与 interaction 轮询
+  - 基于历史请求参数的自动 OOB 注入与回连轮询
+  - 每次 OOB dispatch 独立 payload / session 的精确归因
   - 分级权限与确认门禁
   - 请求/响应脱敏
   - MCP 调用日志与错误日志
   - SQLite 持久化接口索引
+  - 更宽松的 MCP session / initialize 兼容
 
 ## 环境要求
 
@@ -122,6 +131,10 @@ gradlew.bat fatJar
 - `prompts/list`
 
 当前实现偏向兼容常见 MCP 客户端，允许比严格规范更宽松的初始化流程。
+
+工具清单和字段说明见：
+
+- [docs/mcp-tools.md](docs/mcp-tools.md)
 
 ## Claude Code 配置示例
 
@@ -222,6 +235,70 @@ mcp:{
 - SQLite 文件大小不会因为清空数据立即缩小
 - 当前索引更接近“当前 Burp history 的聚合快照”，不是长期跨项目资产仓库
 
+## 接口聚合与实体关联
+
+当前的 endpoint 聚合不是简单按完整 URL 去重，而是按“接口形态”归并，核心维度包括：
+
+- HTTP method
+- 归一化路径
+- 参数结构
+- content type
+- auth context
+
+例如：
+
+- `/api/user/123/profile`
+- `/api/user/456/profile`
+
+会更接近聚合成：
+
+- `/api/user/{int}/profile`
+
+为了避免归一化后 AI 完全失去真实实例值，`endpoints.get` / `endpoints.list` 现在额外返回：
+
+- `relatedHistoryIds`
+- `relatedHistoryRefs`
+- `concreteUrlExamples`
+- `pathParameterExamples`
+- `entitySightings`
+
+另外还新增了两个更高层的分析入口：
+
+- `entity.map`
+- `workflow.request_chain`
+
+其中：
+
+- `relatedHistoryIds`：可以直接继续调 `history.get`
+- `pathParameterExamples`：尽量把机械占位符推断成语义化名字，例如 `userId`、`orderId`
+- `entitySightings`：把真实值按实体视角整理出来，告诉 AI：
+  - 这个值是什么
+  - 出现在哪些位置（path/query/body）
+  - 对应哪些 `historyId`
+  - 出现过哪些真实 URL
+
+推荐 AI 使用方式：
+
+1. 先 `endpoints.get`
+2. 看 `pathParameterExamples` / `entitySightings` 确认真实 ID、UUID 或 query 值
+3. 从 `relatedHistoryIds` 里挑一个真实请求
+4. 再调用 `history.get`
+5. 最后决定是否 `request.replay` / `request.send` / `repeater.from_history`
+
+如果需要跨接口追踪某个值或理解一条请求链，可以进一步使用：
+
+1. `entity.map`
+2. `workflow.request_chain`
+3. `history.get`
+
+如果需要做 OOB 验证，现在推荐直接走：
+
+1. `scan.oob_start`
+2. 读取返回里的 `oobScanId`、`dispatches[*].session.sessionId`、`dispatches[*].payload`
+3. 使用 `scan.oob_status` 按 `oobScanId` 聚合查看回连结果
+
+这样 AI 可以直接把回连结果归因到具体参数和具体 dispatch，而不是只知道“这一轮某处触发了回连”。
+
 ## Token 持久化
 
 `X-Burp-MCP-Token` 默认会持久化保存，不会因为 Burp 重启而自动变化。
@@ -252,12 +329,21 @@ mcp:{
 - 最近错误分类
 - 索引状态
 - 数据库状态
+- 完整 Java 异常堆栈到本地日志文件
+
+最近的稳定性增强包括：
+
+- 更宽松的 `initialize` / session 兼容处理
+- 对异常 URL 的索引解析兼容增强
+- `request.send` / `repeater.*` 的 target 解析与回显
+- `history.search` / `endpoints.list` / `params.list` 等列表工具的分页返回
 
 ## 当前已知限制
 
 - `request.send` 和 `repeater.create_tab` 对原始 HTTP/2 请求的兼容性仍在持续优化
 - 部分 Burp Scanner API 能力在某些 Burp 版本上可能受限
 - SQLite 当前按“当前 history 聚合结果”刷新，不是归档式长期资产库
+- 语义化路径参数命名目前基于启发式推断，不保证永远等于真实业务字段名
 
 
 ## 后续方向

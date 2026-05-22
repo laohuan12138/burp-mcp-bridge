@@ -59,12 +59,14 @@
 | `endpoints.*` | 3 |
 | `params.list` | 1 |
 | `auth.map` | 1 |
+| `collaborator.*` | 3 |
+| `entity.map` | 1 |
 | `request.*` | 3 |
 | `repeater.*` | 2 |
 | `scan.*` | 5 |
 | `export.*` | 2 |
 | `report.summary` | 1 |
-| `workflow.*` | 2 |
+| `workflow.*` | 3 |
 
 ## 1. History
 
@@ -147,6 +149,34 @@
 - 权限：`READ_ONLY`
 - 必填参数：
   - `fingerprintId`
+- 关键返回字段：
+  - `relatedHistoryIds`
+  - `relatedHistoryRefs`
+  - `concreteUrlExamples`
+  - `pathParameterExamples`
+  - `entitySightings`
+
+说明：
+
+- `relatedHistoryIds`：这个聚合接口当前绑定的代表性原始 history id，可直接继续调 `history.get`
+- `relatedHistoryRefs`：这些 id 对应的轻量引用，包含 `url`、`method`、`statusCode`
+- `concreteUrlExamples`：这个归一化接口最近见过的真实 URL 示例
+- `pathParameterExamples`：归一化路径里的占位符实际出现过的值，优先用语义化名字，例如 `userId -> ["123","456"]`
+- `entitySightings`：把 sample requests 里真实出现过的值按实体视角整理出来，展示：
+  - `name`
+  - `value`
+  - `valueType`
+  - `locations`
+  - `historyIds`
+  - `urls`
+
+推荐用法：
+
+1. 先 `endpoints.get`
+2. 看 `pathParameterExamples` 和 `entitySightings`，先确认真实 ID / UUID / query 参数值
+3. 从 `relatedHistoryIds` 里挑一个真实请求
+4. 再用 `history.get` 看完整请求包和响应包
+5. 最后再决定是否 `request.replay` / `request.send`
 
 ### `endpoints.diff`
 
@@ -168,6 +198,51 @@
 - 作用：汇总每个接口的鉴权上下文
 - 权限：`READ_ONLY`
 
+### `collaborator.generate_payload`
+
+- 作用：创建 Burp Collaborator 会话并生成 OOB payload
+- 权限：`ACTIVE_SECURITY`
+- 常用参数：
+  - `label`
+  - `customData`
+  - `withoutServerLocation`
+  - `confirm`
+
+### `collaborator.sessions`
+
+- 作用：列出当前 bridge 进程里的 Collaborator 会话
+- 权限：`READ_ONLY`
+
+### `collaborator.poll`
+
+- 作用：轮询某个 Collaborator 会话，或整次 OOB 扫描的 interactions
+- 权限：`READ_ONLY`
+- 可选参数：
+  - `sessionId`
+  - `oobScanId`
+  - `payload`
+
+### `entity.map`
+
+- 作用：构建跨 endpoint 的实体值索引
+- 权限：`READ_ONLY`
+- 常用参数：
+  - `nameLike`
+  - `valueLike`
+  - `location`
+  - `offset`
+  - `limit`
+
+返回的每一项会告诉你：
+
+- 这个值的语义名
+- 真实值
+- 值类型
+- 出现位置
+- 出现于哪些 endpoint
+- 对应哪些 `historyId`
+- 出现过哪些 URL
+
 ## 5. Request
 
 ### `request.replay`
@@ -182,11 +257,11 @@
 
 ### `request.send`
 
-- 作用：发送原始请求，可附带 mutations
+- 作用：发送原始请求，或基于某条历史请求直接发送，可附带 mutations
 - 权限：`OPERATOR`
-- 必填参数：
-  - `rawRequest`
 - 可选参数：
+  - `rawRequest`
+  - `requestId`
   - `mutations`
   - `accessLevel`
   - `confirm`
@@ -266,6 +341,38 @@
 - 必填参数：
   - `taskId`
 
+### `scan.oob_start`
+
+- 作用：为每次参数注入生成独立 Collaborator payload / session，自动注入历史请求参数并发起 OOB 探测
+- 权限：`ACTIVE_SECURITY`
+- 必填参数：
+  - `requestId`
+- 可选参数：
+  - `label`
+  - `customData`
+  - `withoutServerLocation`
+  - `injectionMode`
+  - `parameterNames`
+  - `parameterTypes`
+  - `confirm`
+
+返回重点字段：
+
+- `oobScanId`
+- `dispatches[*].dispatchId`
+- `dispatches[*].session.sessionId`
+- `dispatches[*].payload`
+- `dispatches[*].injection`
+
+### `scan.oob_status`
+
+- 作用：轮询某个 OOB 会话，或整次 OOB 扫描的 Collaborator interactions
+- 权限：`READ_ONLY`
+- 可选参数：
+  - `sessionId`
+  - `oobScanId`
+  - `payload`
+
 ### `scan.stop`
 
 - 作用：停止扫描任务
@@ -297,6 +404,23 @@
 
 - 作用：抓取可能包含登录态、cookie、token 的上下文请求
 - 权限：`OPERATOR`
+
+### `workflow.request_chain`
+
+- 作用：围绕某条历史请求，按共享实体值推断轻量请求链
+- 权限：`READ_ONLY`
+- 必填参数：
+  - `requestId`
+- 可选参数：
+  - `maxDepth`
+  - `maxNodes`
+
+返回内容包括：
+
+- `seed`
+- `seedEntities`
+- `chain`
+- `replayOrder`
 
 ### `workflow.regression_pack`
 
@@ -352,6 +476,25 @@
 4. `request.replay`
 5. `scan.active_start`
 6. `scan.status`
+
+更复杂的场景推荐：
+
+1. `entity.map`
+2. `workflow.request_chain`
+3. `history.get`
+4. `repeater.from_history` / `request.send`
+
+OOB / Collaborator 场景推荐：
+
+1. `collaborator.generate_payload`
+2. 把 payload 放进 `request.send` / `repeater.create_tab`
+3. `collaborator.poll`
+
+如果希望自动做一轮参数注入式 OOB 探测：
+
+1. `scan.oob_start`
+2. 读取 `oobScanId` 和 `dispatches[*].session.sessionId`
+3. `scan.oob_status`
 
 如果是排查连接问题，优先：
 

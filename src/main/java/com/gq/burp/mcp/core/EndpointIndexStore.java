@@ -301,7 +301,7 @@ public class EndpointIndexStore
                     row.put("lastSeenEpochMs", resultSet.getLong("last_seen_epoch_ms"));
                     row.put("seenHosts", fromJson(resultSet.getString("seen_hosts_json")));
                     row.put("statusCodes", fromJson(resultSet.getString("status_codes_json")));
-                    row.put("params", fromJson(resultSet.getString("params_json")));
+                    row.put("params", sanitizeParamsForDisplay(fromJson(resultSet.getString("params_json"))));
                     row.put("responseShape", fromJson(resultSet.getString("response_json")));
                     results.add(row);
                 }
@@ -522,6 +522,83 @@ public class EndpointIndexStore
             builder.append(' ');
         }
         builder.append(value);
+    }
+
+    private Object sanitizeParamsForDisplay(Object params)
+    {
+        if (!(params instanceof List<?> list))
+        {
+            return params;
+        }
+        List<Map<String, Object>> sanitized = new ArrayList<>();
+        int fallbackIndex = 1;
+        for (Object item : list)
+        {
+            if (!(item instanceof Map<?, ?> source))
+            {
+                continue;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            String fallback = "param" + fallbackIndex++;
+            row.put("name", sanitizeDisplayName(stringValue(source, "name", ""), fallback));
+            row.put("location", stringValue(source, "location", ""));
+            row.put("valueType", stringValue(source, "valueType", "string"));
+            row.put("sensitive", Boolean.parseBoolean(stringValue(source, "sensitive", "false")));
+            Object examples = source.get("examples");
+            row.put("examples", examples instanceof List<?> ? examples : Collections.emptyList());
+            sanitized.add(row);
+        }
+        return sanitized;
+    }
+
+    private String sanitizeDisplayName(String rawName, String fallback)
+    {
+        if (rawName == null)
+        {
+            return fallback;
+        }
+        String trimmed = rawName.trim();
+        if (trimmed.isBlank())
+        {
+            return fallback;
+        }
+        StringBuilder cleaned = new StringBuilder();
+        int readableCount = 0;
+        for (int index = 0; index < trimmed.length(); index++)
+        {
+            char current = trimmed.charAt(index);
+            if (Character.isISOControl(current))
+            {
+                continue;
+            }
+            if (isReadableDisplayChar(current))
+            {
+                cleaned.append(current);
+                readableCount++;
+            }
+        }
+
+        String candidate = cleaned.toString().trim();
+        if (candidate.isBlank())
+        {
+            return fallback;
+        }
+        if (readableCount < Math.max(2, trimmed.length() / 3))
+        {
+            return fallback;
+        }
+        return candidate;
+    }
+
+    private boolean isReadableDisplayChar(char value)
+    {
+        return Character.isLetterOrDigit(value)
+            || value == '_'
+            || value == '-'
+            || value == '.'
+            || value == '$'
+            || value == '['
+            || value == ']';
     }
 
     private String toJson(Object value)
