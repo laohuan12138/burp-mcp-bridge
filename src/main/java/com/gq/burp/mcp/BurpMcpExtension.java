@@ -28,8 +28,8 @@ public class BurpMcpExtension implements BurpExtension
     {
         api.extension().setName("Burp MCP Bridge");
 
-        PluginConfig config = PluginConfig.defaults();
         RuntimeSettings runtimeSettings = new RuntimeSettings(api.persistence().extensionData());
+        PluginConfig config = PluginConfig.defaults(runtimeSettings.getBindHost());
         runtimeSettings.configureExternalStateDirectory(resolveStateDirectory(api.extension().filename(), runtimeSettings.getIndexDbDirectory()));
         PolicyEngine policyEngine = new PolicyEngine(config, runtimeSettings);
         AuditLogger auditLogger = new AuditLogger();
@@ -42,6 +42,7 @@ public class BurpMcpExtension implements BurpExtension
             runtimeSettings,
             server::healthSnapshot,
             server::statusSnapshot,
+            server::rebind,
             server::rebuildIndexNow,
             server::clearIndexDatabase,
             query -> server.searchIndexDatabase(query, 100),

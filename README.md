@@ -12,6 +12,7 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
 
 - Burp 内嵌式 MCP bridge
 - 本地 HTTP MCP 服务，默认监听 `127.0.0.1:31337`
+- Bridge 页面可切换监听 `127.0.0.1` 或 `0.0.0.0`
 - 面向 Claude Code 等 MCP 客户端
 - 支持接口聚合、去重、发包、Repeater、扫描、SQLite 索引
 
@@ -35,6 +36,7 @@ Burp Suite 内嵌扩展型 MCP bridge，用来把 Burp 里的 `HTTP history`、`
 
 - Burp Montoya 扩展，加载后在 Burp 内启动本地 MCP 服务
 - 默认监听 `127.0.0.1:31337`
+- 可在 Bridge 页把监听地址切到 `0.0.0.0`，供受信任网段内的远端 MCP 客户端连接
 - Burp 可视化工作台：`Burp MCP`
 - MCP tools 分组：
   - `history.*`
@@ -101,19 +103,19 @@ gradlew.bat fatJar
 
 产物默认位于：
 
-- `build/libs/burp-mcp-bridge-1.2.0.jar`
-- `build/libs/burp-mcp-bridge-1.2.0-all.jar`
+- `build/libs/burp-mcp-bridge-1.3.0.jar`
+- `build/libs/burp-mcp-bridge-1.3.0-all.jar`
 
 推荐加载 fat jar：
 
-- `build/libs/burp-mcp-bridge-1.2.0-all.jar`
+- `build/libs/burp-mcp-bridge-1.3.0-all.jar`
 
 ## 安装到 Burp
 
 1. 构建 fat jar
 2. 打开 Burp `Extensions`
 3. 添加 `Java` 扩展
-4. 选择 `build/libs/burp-mcp-bridge-1.2.0-all.jar`
+4. 选择 `build/libs/burp-mcp-bridge-1.3.0-all.jar`
 5. 加载成功后，在 Burp 中打开：
    - `Burp MCP`
 6. 在 `Burp MCP` 顶层标签内切换：
@@ -129,6 +131,16 @@ gradlew.bat fatJar
   - `X-Burp-MCP-Token`
   - 或 `Authorization: Bearer <token>`
 
+远端监听说明：
+
+- 当 `Bind host = 127.0.0.1` 时，只接受本机客户端
+- 当 `Bind host = 0.0.0.0` 时，仍然默认只接受本机客户端
+- 只有在 Bridge 页填写了 `Remote client allowlist` 后，远端 IP 或 CIDR 才会被放行
+- 支持示例：
+  - `192.168.1.50`
+  - `192.168.1.0/24`
+  - `10.0.0.0/8`
+
 支持的 MCP 方法：
 
 - `initialize`
@@ -141,6 +153,8 @@ gradlew.bat fatJar
 - `prompts/list`
 
 当前实现偏向兼容常见 MCP 客户端，允许比严格规范更宽松的初始化流程。
+
+如果你把 Bridge 的监听地址改成 `0.0.0.0`，插件会立即热切换监听地址。面板里生成的 Claude Code 配置仍默认使用 `127.0.0.1`，这是为了本机客户端直接可用；远端客户端请把 URL 主机名替换成 Burp 所在机器的可达 IP，并在 `Remote client allowlist` 中显式放行对应 IP 或 CIDR。
 
 工具清单和字段说明见：
 
@@ -206,6 +220,7 @@ mcp:{
   - `OPERATOR`
   - `ACTIVE_SECURITY`
 - `confirm=true` 门禁开关
+- 远端 MCP 客户端白名单
 - 写操作与扫描目标白名单
 - 生产环境扫描拦截
 - HTTP timeout
@@ -213,6 +228,7 @@ mcp:{
 - history max entries
 - replay retry count
 - token 查看、复制、旋转
+- MCP 监听地址切换：`127.0.0.1` / `0.0.0.0`
 - MCP 调用日志
 - endpoint 索引状态
 - SQLite 搜索 / 清空 / 重建

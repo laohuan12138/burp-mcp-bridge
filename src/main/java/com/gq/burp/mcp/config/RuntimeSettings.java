@@ -32,6 +32,8 @@ public class RuntimeSettings
     private static final String KEY_HISTORY_MAX_ENTRIES = "historyMaxEntries";
     private static final String KEY_REPLAY_RETRY_COUNT = "replayRetryCount";
     private static final String KEY_INDEX_DB_DIRECTORY = "indexDbDirectory";
+    private static final String KEY_BIND_HOST = "bindHost";
+    private static final String KEY_REMOTE_CLIENT_ALLOWLIST = "remoteClientAllowlist";
     private static final String KEY_PASSIVE_AI_SCANNING_ENABLED = "passiveAiScanningEnabled";
     private static final String KEY_AI_PROVIDER_TYPE = "aiProviderType";
     private static final String KEY_AI_BASE_URL = "aiBaseUrl";
@@ -69,6 +71,8 @@ public class RuntimeSettings
     private volatile int historyMaxEntries;
     private volatile int replayRetryCount;
     private volatile String indexDbDirectory;
+    private volatile String bindHost;
+    private volatile String remoteClientAllowlist;
     private volatile boolean passiveAiScanningEnabled;
     private volatile AiProviderType aiProviderType;
     private volatile String aiBaseUrl;
@@ -137,6 +141,11 @@ public class RuntimeSettings
 
         String persistedIndexDbDirectory = store.getString(KEY_INDEX_DB_DIRECTORY);
         indexDbDirectory = persistedIndexDbDirectory == null ? "" : persistedIndexDbDirectory;
+
+        bindHost = PluginConfig.normalizeBindHost(store.getString(KEY_BIND_HOST));
+
+        String persistedRemoteClientAllowlist = store.getString(KEY_REMOTE_CLIENT_ALLOWLIST);
+        remoteClientAllowlist = persistedRemoteClientAllowlist == null ? "" : persistedRemoteClientAllowlist;
 
         Boolean persistedPassiveAiScanningEnabled = store.getBoolean(KEY_PASSIVE_AI_SCANNING_ENABLED);
         passiveAiScanningEnabled = persistedPassiveAiScanningEnabled != null && persistedPassiveAiScanningEnabled;
@@ -220,6 +229,8 @@ public class RuntimeSettings
         store.setInteger(KEY_HISTORY_MAX_ENTRIES, historyMaxEntries);
         store.setInteger(KEY_REPLAY_RETRY_COUNT, replayRetryCount);
         store.setString(KEY_INDEX_DB_DIRECTORY, indexDbDirectory == null ? "" : indexDbDirectory);
+        store.setString(KEY_BIND_HOST, bindHost == null ? PluginConfig.LOOPBACK_BIND_HOST : bindHost);
+        store.setString(KEY_REMOTE_CLIENT_ALLOWLIST, remoteClientAllowlist == null ? "" : remoteClientAllowlist);
         store.setBoolean(KEY_PASSIVE_AI_SCANNING_ENABLED, passiveAiScanningEnabled);
         store.setString(KEY_AI_PROVIDER_TYPE, aiProviderType.name());
         store.setString(KEY_AI_BASE_URL, aiBaseUrl == null ? "" : aiBaseUrl);
@@ -398,6 +409,28 @@ public class RuntimeSettings
     public synchronized void setIndexDbDirectory(String indexDbDirectory)
     {
         this.indexDbDirectory = indexDbDirectory == null ? "" : indexDbDirectory.trim();
+        save();
+    }
+
+    public String getBindHost()
+    {
+        return bindHost;
+    }
+
+    public synchronized void setBindHost(String bindHost)
+    {
+        this.bindHost = PluginConfig.normalizeBindHost(bindHost);
+        save();
+    }
+
+    public String getRemoteClientAllowlist()
+    {
+        return remoteClientAllowlist;
+    }
+
+    public synchronized void setRemoteClientAllowlist(String remoteClientAllowlist)
+    {
+        this.remoteClientAllowlist = remoteClientAllowlist == null ? "" : remoteClientAllowlist.trim();
         save();
     }
 

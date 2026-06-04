@@ -28,6 +28,8 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +69,7 @@ public class McpHttpServer
     private final Path logFilePath;
     private HttpServer server;
     private ScheduledExecutorService indexExecutor;
+    private volatile String currentBindHost;
     private volatile boolean initialized;
     private volatile String sessionId;
     private volatile String lastMethod = "";
@@ -98,34 +101,35 @@ public class McpHttpServer
         this.endpointIndexCache = new EndpointIndexCache(this.trafficIntelligenceService, this::historyForIndexing, this.endpointIndexStore);
         this.redactor = new Redactor(config);
         this.logFilePath = this.endpointIndexStore.dbPath().getParent().resolve("burp-mcp-bridge.log");
+        this.currentBindHost = PluginConfig.normalizeBindHost(runtimeSettings.getBindHost());
     }
 
-    public void start()
+    public synchronized void start()
     {
-        try
-        {
-            server = HttpServer.create(new InetSocketAddress(config.getBindHost(), config.getBindPort()), 0);
-            server.createContext("/health", new JsonHandler(exchange -> bridgeHealth()));
-            server.createContext("/mcp", new JsonHandler(this::handleMcp));
-            server.setExecutor(Executors.newCachedThreadPool());
-            server.start();
-            startIndexRefreshLoop();
-        }
-        catch (IOException e)
-        {
-            throw new IllegalStateException("Unable to start MCP bridge", e);
-        }
+        startHttpServer(currentBindHost);
+        startIndexRefreshLoop();
     }
 
-    public void stop()
+    public synchronized Map<String, Object> rebind(String bindHost)
     {
-        if (server != null)
+        String normalizedHost = PluginConfig.normalizeBindHost(bindHost);
+        runtimeSettings.setBindHost(normalizedHost);
+        if (Objects.equals(currentBindHost, normalizedHost) && server != null)
         {
-            server.stop(0);
+            return bridgeStatus();
         }
+        stopHttpServer();
+        startHttpServer(normalizedHost);
+        return bridgeStatus();
+    }
+
+    public synchronized void stop()
+    {
+        stopHttpServer();
         if (indexExecutor != null)
         {
             indexExecutor.shutdownNow();
+            indexExecutor = null;
         }
     }
 
@@ -344,9 +348,9 @@ public class McpHttpServer
             noteRequest("DELETE /mcp");
             appendRequestLog("rpcMethod", "DELETE /mcp");
             validateOrigin(exchange);
-            if (!exchange.getRemoteAddress().getAddress().isLoopbackAddress())
+            if (!isAllowedClient(exchange))
             {
-                throw new IllegalStateException("MCP bridge only accepts loopback clients");
+                throw new IllegalStateException(clientRejectionMessage(exchange));
             }
             enforceAuth(exchange);
             String requestSessionId = exchange.getRequestHeaders().getFirst("Mcp-Session-Id");
@@ -364,9 +368,9 @@ public class McpHttpServer
         }
         validateOrigin(exchange);
         validateProtocolVersion(exchange);
-        if (!exchange.getRemoteAddress().getAddress().isLoopbackAddress())
+        if (!isAllowedClient(exchange))
         {
-            throw new IllegalStateException("MCP bridge only accepts loopback clients");
+            throw new IllegalStateException(clientRejectionMessage(exchange));
         }
         enforceAuth(exchange);
 
@@ -2705,26 +2709,27 @@ public class McpHttpServer
     private Map<String, Object> bridgeStatus()
     {
         Map<String, Object> payload = new LinkedHashMap<>();
+        Map<String, Object> runtime = new LinkedHashMap<>();
+        runtime.put("defaultAccessLevel", runtimeSettings.getDefaultAccessLevel().name());
+        runtime.put("requireOperatorConfirm", runtimeSettings.isRequireOperatorConfirm());
+        runtime.put("requireActiveConfirm", runtimeSettings.isRequireActiveConfirm());
+        runtime.put("httpTimeoutMs", runtimeSettings.getHttpTimeoutMs());
+        runtime.put("historyCacheTtlMs", runtimeSettings.getHistoryCacheTtlMs());
+        runtime.put("historyMaxEntries", runtimeSettings.getHistoryMaxEntries());
+        runtime.put("replayRetryCount", runtimeSettings.getReplayRetryCount());
+        runtime.put("blockProductionScans", runtimeSettings.isBlockProductionScans());
+        runtime.put("allowedHostsConfigured", !runtimeSettings.getAllowedHosts().trim().isEmpty());
+        runtime.put("remoteClientAllowlistConfigured", !runtimeSettings.getRemoteClientAllowlist().trim().isEmpty());
+        runtime.put("indexDbDirectoryOverride", runtimeSettings.getIndexDbDirectory());
         payload.put("initialized", initialized);
         payload.put("sessionActive", sessionId != null && !sessionId.isEmpty());
-        payload.put("bind", config.getBindHost() + ":" + config.getBindPort());
+        payload.put("bind", currentBindHost + ":" + config.getBindPort());
         payload.put("lastMethod", lastMethod);
         payload.put("lastRequestEpochMs", lastRequestEpochMs);
         payload.put("lastError", lastError);
         payload.put("recentErrors", new ArrayList<Map<String, Object>>(recentErrors));
         payload.put("recentCalls", recentCallLogs());
-        payload.put("runtime", Map.of(
-            "defaultAccessLevel", runtimeSettings.getDefaultAccessLevel().name(),
-            "requireOperatorConfirm", runtimeSettings.isRequireOperatorConfirm(),
-            "requireActiveConfirm", runtimeSettings.isRequireActiveConfirm(),
-            "httpTimeoutMs", runtimeSettings.getHttpTimeoutMs(),
-            "historyCacheTtlMs", runtimeSettings.getHistoryCacheTtlMs(),
-            "historyMaxEntries", runtimeSettings.getHistoryMaxEntries(),
-            "replayRetryCount", runtimeSettings.getReplayRetryCount(),
-            "blockProductionScans", runtimeSettings.isBlockProductionScans(),
-            "allowedHostsConfigured", !runtimeSettings.getAllowedHosts().trim().isEmpty(),
-            "indexDbDirectoryOverride", runtimeSettings.getIndexDbDirectory()
-        ));
+        payload.put("runtime", runtime);
         payload.put("index", endpointIndexCache.status());
         payload.put("database", endpointIndexStore.status());
         payload.put("logFile", logFilePath());
@@ -3436,6 +3441,10 @@ public class McpHttpServer
 
     private void validateOrigin(HttpExchange exchange)
     {
+        if (allowsNonLoopbackClients())
+        {
+            return;
+        }
         String origin = exchange.getRequestHeaders().getFirst("Origin");
         if (origin == null || origin.trim().isEmpty())
         {
@@ -3449,6 +3458,145 @@ public class McpHttpServer
             return;
         }
         throw new IllegalStateException("Rejected Origin header");
+    }
+
+    private boolean isAllowedClient(HttpExchange exchange)
+    {
+        if (exchange.getRemoteAddress() == null || exchange.getRemoteAddress().getAddress() == null)
+        {
+            return false;
+        }
+        InetAddress address = exchange.getRemoteAddress().getAddress();
+        if (address.isLoopbackAddress())
+        {
+            return true;
+        }
+        if (!allowsNonLoopbackClients())
+        {
+            return false;
+        }
+        return isAllowlistedRemoteClient(address);
+    }
+
+    private boolean allowsNonLoopbackClients()
+    {
+        return PluginConfig.ALL_INTERFACES_BIND_HOST.equals(currentBindHost);
+    }
+
+    private boolean isAllowlistedRemoteClient(InetAddress address)
+    {
+        String raw = runtimeSettings.getRemoteClientAllowlist();
+        if (raw == null || raw.trim().isEmpty())
+        {
+            return false;
+        }
+        String hostAddress = address.getHostAddress();
+        for (String token : raw.split("[,\\r\\n]+"))
+        {
+            String rule = token.trim();
+            if (rule.isEmpty())
+            {
+                continue;
+            }
+            if (matchesClientRule(address, hostAddress, rule))
+            {
+                return true;
+            }
+        }
+        appendRequestLog("rejectedClientIp", hostAddress);
+        return false;
+    }
+
+    private boolean matchesClientRule(InetAddress address, String hostAddress, String rule)
+    {
+        if (rule.contains("/"))
+        {
+            return matchesCidr(address, rule);
+        }
+        if ("localhost".equalsIgnoreCase(rule))
+        {
+            return address.isLoopbackAddress();
+        }
+        return hostAddress.equalsIgnoreCase(rule);
+    }
+
+    private boolean matchesCidr(InetAddress address, String cidr)
+    {
+        try
+        {
+            String[] parts = cidr.split("/", 2);
+            if (parts.length != 2)
+            {
+                return false;
+            }
+            InetAddress networkAddress = InetAddress.getByName(parts[0].trim());
+            int prefixLength = Integer.parseInt(parts[1].trim());
+            byte[] addressBytes = address.getAddress();
+            byte[] networkBytes = networkAddress.getAddress();
+            if (addressBytes.length != networkBytes.length)
+            {
+                return false;
+            }
+            int maxPrefix = addressBytes.length * 8;
+            if (prefixLength < 0 || prefixLength > maxPrefix)
+            {
+                return false;
+            }
+            BigInteger mask = prefixLength == 0
+                ? BigInteger.ZERO
+                : BigInteger.ONE.shiftLeft(prefixLength).subtract(BigInteger.ONE).shiftLeft(maxPrefix - prefixLength);
+            BigInteger addressValue = new BigInteger(1, addressBytes);
+            BigInteger networkValue = new BigInteger(1, networkBytes);
+            return addressValue.and(mask).equals(networkValue.and(mask));
+        }
+        catch (Exception ignored)
+        {
+            return false;
+        }
+    }
+
+    private String clientRejectionMessage(HttpExchange exchange)
+    {
+        String clientIp = exchange.getRemoteAddress() == null || exchange.getRemoteAddress().getAddress() == null
+            ? "unknown"
+            : exchange.getRemoteAddress().getAddress().getHostAddress();
+        if (allowsNonLoopbackClients())
+        {
+            if (runtimeSettings.getRemoteClientAllowlist().trim().isEmpty())
+            {
+                return "MCP bridge rejected client " + clientIp
+                    + " because bind host is 0.0.0.0 but Remote client allowlist is empty";
+            }
+            return "MCP bridge rejected client " + clientIp
+                + " because it is not present in Remote client allowlist";
+        }
+        return "MCP bridge rejected non-loopback client " + clientIp + " while bound to 127.0.0.1";
+    }
+
+    private void startHttpServer(String bindHost)
+    {
+        try
+        {
+            server = HttpServer.create(new InetSocketAddress(bindHost, config.getBindPort()), 0);
+            server.createContext("/health", new JsonHandler(exchange -> bridgeHealth()));
+            server.createContext("/mcp", new JsonHandler(this::handleMcp));
+            server.setExecutor(Executors.newCachedThreadPool());
+            server.start();
+            currentBindHost = bindHost;
+        }
+        catch (IOException e)
+        {
+            throw new IllegalStateException("Unable to start MCP bridge on " + bindHost + ":" + config.getBindPort(), e);
+        }
+    }
+
+    private void stopHttpServer()
+    {
+        if (server != null)
+        {
+            server.stop(0);
+            server = null;
+        }
     }
 
     private void validateProtocolVersion(HttpExchange exchange)

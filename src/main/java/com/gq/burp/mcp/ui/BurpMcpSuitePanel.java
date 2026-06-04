@@ -53,6 +53,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
     private final RuntimeSettings runtimeSettings;
     private final Supplier<Map<String, Object>> healthSupplier;
     private final Supplier<Map<String, Object>> statusSupplier;
+    private final Function<String, Map<String, Object>> rebindBridgeFunction;
     private final Supplier<Map<String, Object>> rebuildIndexSupplier;
     private final Supplier<Map<String, Object>> clearIndexDatabaseSupplier;
     private final Function<String, Map<String, Object>> searchIndexDatabaseFunction;
@@ -64,6 +65,9 @@ public class BurpMcpSuitePanel implements SettingsPanel
     private final JComboBox<AccessLevel> defaultAccessLevel;
     private final JCheckBox requireOperatorConfirm;
     private final JCheckBox requireActiveConfirm;
+    private final JComboBox<String> bindHostBox;
+    private final JComponent remoteClientAllowlistPanel;
+    private final JTextArea remoteClientAllowlistArea;
     private final JTextArea allowedHostsArea;
     private final JCheckBox blockProductionScans;
     private final JTextArea productionPatternsArea;
@@ -96,6 +100,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         RuntimeSettings runtimeSettings,
         Supplier<Map<String, Object>> healthSupplier,
         Supplier<Map<String, Object>> statusSupplier,
+        Function<String, Map<String, Object>> rebindBridgeFunction,
         Supplier<Map<String, Object>> rebuildIndexSupplier,
         Supplier<Map<String, Object>> clearIndexDatabaseSupplier,
         Function<String, Map<String, Object>> searchIndexDatabaseFunction,
@@ -108,6 +113,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         this.runtimeSettings = runtimeSettings;
         this.healthSupplier = healthSupplier;
         this.statusSupplier = statusSupplier;
+        this.rebindBridgeFunction = rebindBridgeFunction;
         this.rebuildIndexSupplier = rebuildIndexSupplier;
         this.clearIndexDatabaseSupplier = clearIndexDatabaseSupplier;
         this.searchIndexDatabaseFunction = searchIndexDatabaseFunction;
@@ -125,7 +131,20 @@ public class BurpMcpSuitePanel implements SettingsPanel
         content.setBorder(BorderFactory.createEmptyBorder(16, 16, 16, 16));
 
         content.add(sectionTitle("Bridge"));
-        content.add(line("Bind", pluginConfig.getBindHost() + ":" + pluginConfig.getBindPort()));
+        bindHostBox = new JComboBox<>(new String[] {PluginConfig.LOOPBACK_BIND_HOST, PluginConfig.ALL_INTERFACES_BIND_HOST});
+        bindHostBox.setSelectedItem(PluginConfig.normalizeBindHost(runtimeSettings.getBindHost()));
+        content.add(wrap("Bind host", bindHostBox));
+        content.add(line("Bind port", String.valueOf(pluginConfig.getBindPort())));
+        content.add(note(
+            "Changing bind host now hot-reloads the MCP listener immediately. If you choose 0.0.0.0, the bridge becomes reachable from other machines on trusted networks that can reach this host."
+        ));
+        remoteClientAllowlistArea = new JTextArea(runtimeSettings.getRemoteClientAllowlist());
+        configureTextArea(remoteClientAllowlistArea, 4, true);
+        remoteClientAllowlistPanel = wrapArea(
+            "Remote client allowlist for MCP bridge (IP, CIDR, comma or newline separated). In 0.0.0.0 mode, blank means only loopback is allowed.",
+            remoteClientAllowlistArea
+        );
+        content.add(remoteClientAllowlistPanel);
         JPanel summaryPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 16, 0));
         bridgeStateLabel = new JLabel("Bridge: unknown");
         sessionStateLabel = new JLabel("Session: unknown");
@@ -295,6 +314,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         searchIndexButton.addActionListener(event -> searchIndexDatabase(indexSearchField.getText()));
         clearIndexButton.addActionListener(event -> clearIndexDatabase());
         clearCallLogsButton.addActionListener(event -> clearMcpCallLogs());
+        bindHostBox.addActionListener(event -> applyBindHostChange());
         defaultAccessLevel.addActionListener(event -> syncFromForm());
         requireOperatorConfirm.addActionListener(event -> syncFromForm());
         requireActiveConfirm.addActionListener(event -> syncFromForm());
@@ -319,6 +339,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
                 syncFromForm();
             }
         });
+        remoteClientAllowlistArea.getDocument().addDocumentListener(new SyncingDocumentListener());
         allowedHostsArea.getDocument().addDocumentListener(new SyncingDocumentListener());
         productionPatternsArea.getDocument().addDocumentListener(new SyncingDocumentListener());
         httpTimeoutField.getDocument().addDocumentListener(new SyncingDocumentListener());
@@ -328,6 +349,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         indexDbDirectoryField.getDocument().addDocumentListener(new SyncingDocumentListener());
 
         refreshClaudeConfig();
+        refreshRemoteClientAllowlistVisibility();
         refreshDiagnostics();
         updateDatabasePath(dbPathField);
 
@@ -373,6 +395,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
 
     private void syncFromForm()
     {
+        runtimeSettings.setRemoteClientAllowlist(remoteClientAllowlistArea.getText());
         runtimeSettings.setDefaultAccessLevel((AccessLevel) defaultAccessLevel.getSelectedItem());
         runtimeSettings.setRequireOperatorConfirm(requireOperatorConfirm.isSelected());
         runtimeSettings.setRequireActiveConfirm(requireActiveConfirm.isSelected());
@@ -387,10 +410,13 @@ public class BurpMcpSuitePanel implements SettingsPanel
         runtimeSettings.setAuthToken(tokenField.getText());
         refreshClaudeConfig();
         SwingUtilities.invokeLater(() -> statusLabel.setText(
-            "Saved: default=" + runtimeSettings.getDefaultAccessLevel().name()
+            "Saved: bindHost=" + runtimeSettings.getBindHost()
+                + " (active)"
+                + ", default=" + runtimeSettings.getDefaultAccessLevel().name()
                 + ", operatorConfirm=" + runtimeSettings.isRequireOperatorConfirm()
                 + ", activeConfirm=" + runtimeSettings.isRequireActiveConfirm()
                 + ", prodScanBlock=" + runtimeSettings.isBlockProductionScans()
+                + ", remoteClientAllowlistConfigured=" + !runtimeSettings.getRemoteClientAllowlist().isBlank()
                 + ", timeoutMs=" + runtimeSettings.getHttpTimeoutMs()
                 + ", retries=" + runtimeSettings.getReplayRetryCount()
                 + ", cacheTtlMs=" + runtimeSettings.getHistoryCacheTtlMs()
@@ -398,10 +424,39 @@ public class BurpMcpSuitePanel implements SettingsPanel
         ));
     }
 
+    private void applyBindHostChange()
+    {
+        String selectedHost = String.valueOf(bindHostBox.getSelectedItem());
+        runtimeSettings.setBindHost(selectedHost);
+        refreshRemoteClientAllowlistVisibility();
+        refreshClaudeConfig();
+        statusLabel.setText("Rebinding MCP bridge to " + selectedHost + "...");
+        new Thread(() ->
+        {
+            try
+            {
+                Map<String, Object> result = rebindBridgeFunction.apply(selectedHost);
+                SwingUtilities.invokeLater(() ->
+                {
+                    refreshDiagnostics();
+                    statusLabel.setText("MCP bridge rebound to " + result.getOrDefault("bind", selectedHost + ":" + pluginConfig.getBindPort()));
+                });
+            }
+            catch (Exception e)
+            {
+                SwingUtilities.invokeLater(() ->
+                {
+                    statusLabel.setText("Bind host change failed: " + e.getMessage());
+                    refreshDiagnostics();
+                });
+            }
+        }, "burp-mcp-rebind").start();
+    }
+
     private void refreshClaudeConfig()
     {
         String token = runtimeSettings.getAuthToken();
-        String url = "http://" + pluginConfig.getBindHost() + ":" + pluginConfig.getBindPort() + "/mcp";
+        String url = "http://" + claudeConfigHost() + ":" + pluginConfig.getBindPort() + "/mcp";
         String config = "{\n"
             + "  \"mcpServers\": {\n"
             + "    \"burp-mcp\": {\n"
@@ -488,7 +543,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
                     .connectTimeout(Duration.ofSeconds(3))
                     .build();
                 HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create("http://" + pluginConfig.getBindHost() + ":" + pluginConfig.getBindPort() + "/health"))
+                    .uri(URI.create("http://" + claudeConfigHost() + ":" + pluginConfig.getBindPort() + "/health"))
                     .timeout(Duration.ofSeconds(5))
                     .GET()
                     .build();
@@ -516,7 +571,7 @@ public class BurpMcpSuitePanel implements SettingsPanel
         {
             if (Desktop.isDesktopSupported())
             {
-                Desktop.getDesktop().browse(URI.create("http://" + pluginConfig.getBindHost() + ":" + pluginConfig.getBindPort() + "/health"));
+                Desktop.getDesktop().browse(URI.create("http://" + claudeConfigHost() + ":" + pluginConfig.getBindPort() + "/health"));
                 statusLabel.setText("Opened /health in browser");
                 return;
             }
@@ -861,6 +916,20 @@ public class BurpMcpSuitePanel implements SettingsPanel
         return row;
     }
 
+    private JComponent note(String value)
+    {
+        JTextArea area = new JTextArea(value);
+        area.setEditable(false);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setOpaque(false);
+        area.setFont(area.getFont().deriveFont(Font.PLAIN, 12f));
+        area.setForeground(new Color(110, 110, 110));
+        area.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
+        area.setAlignmentX(JComponent.LEFT_ALIGNMENT);
+        return area;
+    }
+
     private JComponent wrap(String label, JComponent component)
     {
         JPanel row = new JPanel(new BorderLayout(8, 0));
@@ -911,6 +980,24 @@ public class BurpMcpSuitePanel implements SettingsPanel
         {
             return fallback;
         }
+    }
+
+    private void refreshRemoteClientAllowlistVisibility()
+    {
+        boolean visible = PluginConfig.ALL_INTERFACES_BIND_HOST.equals(String.valueOf(bindHostBox.getSelectedItem()));
+        remoteClientAllowlistPanel.setVisible(visible);
+        remoteClientAllowlistPanel.revalidate();
+        remoteClientAllowlistPanel.repaint();
+    }
+
+    private String claudeConfigHost()
+    {
+        String bindHost = PluginConfig.normalizeBindHost(runtimeSettings.getBindHost());
+        if (PluginConfig.ALL_INTERFACES_BIND_HOST.equals(bindHost))
+        {
+            return PluginConfig.LOOPBACK_BIND_HOST;
+        }
+        return bindHost;
     }
 
     private final class SyncingDocumentListener implements DocumentListener

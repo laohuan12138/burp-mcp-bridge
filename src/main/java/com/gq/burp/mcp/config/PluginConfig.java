@@ -8,6 +8,8 @@ import java.util.Set;
 
 public class PluginConfig
 {
+    public static final String LOOPBACK_BIND_HOST = "127.0.0.1";
+    public static final String ALL_INTERFACES_BIND_HOST = "0.0.0.0";
     private final String bindHost;
     private final int bindPort;
     private final int maxSamplesPerEndpoint;
@@ -26,8 +28,13 @@ public class PluginConfig
 
     public static PluginConfig defaults()
     {
+        return defaults(LOOPBACK_BIND_HOST);
+    }
+
+    public static PluginConfig defaults(String bindHost)
+    {
         return new PluginConfig(
-            "127.0.0.1",
+            normalizeBindHost(bindHost),
             31337,
             5,
             10_000,
@@ -58,5 +65,19 @@ public class PluginConfig
     public Set<String> getRedactedHeaders()
     {
         return redactedHeaders;
+    }
+
+    public boolean allowsNonLoopbackClients()
+    {
+        return ALL_INTERFACES_BIND_HOST.equals(bindHost);
+    }
+
+    public static String normalizeBindHost(String bindHost)
+    {
+        if (ALL_INTERFACES_BIND_HOST.equals(bindHost))
+        {
+            return ALL_INTERFACES_BIND_HOST;
+        }
+        return LOOPBACK_BIND_HOST;
     }
 }
